@@ -7,7 +7,7 @@ from app.config import Settings
 from app.hubspot.assinatura import requisicao_autentica
 from app.servicos.normalizacao import dominio_do_email
 
-BASE = dict(hubspot_token="t", hubspot_webhook_secret="s", database_url="x")
+BASE = dict(hubspot_token="t", hubspot_webhook_secret="s", metricas_token="m", database_url="x")
 PERSONALIZADO = dict(
     fonte_dominio_ativa=True,
     provedor_dominio_preset="personalizado",
@@ -16,7 +16,7 @@ PERSONALIZADO = dict(
 )
 
 
-@pytest.mark.parametrize("campo", ["hubspot_webhook_secret", "hubspot_token"])
+@pytest.mark.parametrize("campo", ["hubspot_webhook_secret", "hubspot_token", "metricas_token"])
 @pytest.mark.parametrize("valor", ["", "   "])
 def test_segredo_vazio_e_recusado(campo, valor):
     with pytest.raises(ValidationError, match="não pode ser vazio"):
@@ -66,3 +66,10 @@ def test_dominio_invalido_nao_vira_consulta(email):
 ])
 def test_dominio_valido_continua_aceito(email, esperado):
     assert dominio_do_email(email) == esperado
+
+
+def test_metricas_token_e_obrigatorio(monkeypatch):
+    monkeypatch.delenv("METRICAS_TOKEN", raising=False)
+    sem_token = {k: v for k, v in BASE.items() if k != "metricas_token"}
+    with pytest.raises(ValidationError, match="metricas_token"):
+        Settings(**sem_token, _env_file=None)

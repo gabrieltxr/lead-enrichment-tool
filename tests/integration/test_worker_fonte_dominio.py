@@ -52,7 +52,7 @@ class ProvedorFalso:
 @pytest.fixture
 def settings():
     return Settings(
-        hubspot_token="t", hubspot_webhook_secret="s", database_url="x", max_tentativas=3,
+        hubspot_token="t", hubspot_webhook_secret="s", metricas_token="m", database_url="x", max_tentativas=3,
         mapa_propriedades=MAPA_PROPRIEDADES,
     )
 
@@ -165,7 +165,7 @@ async def test_mesma_propriedade_por_fontes_diferentes_nao_vira_campo_manual(eng
     def roteador(request):
         return brasilapi(request) if request.url.host == "brasilapi.com.br" else httpx.Response(200, json=apollo)
 
-    settings = Settings(hubspot_token="t", hubspot_webhook_secret="s", database_url="x")
+    settings = Settings(hubspot_token="t", hubspot_webhook_secret="s", metricas_token="m", database_url="x")
     hubspot = HubSpotFalso({"101": _contato()}, propriedades=["website", "country"])
     evento_id = _novo_evento(sessao)
     async with httpx.AsyncClient(transport=httpx.MockTransport(roteador)) as http:
@@ -194,7 +194,7 @@ async def test_mesma_propriedade_por_fontes_diferentes_nao_vira_campo_manual(eng
 
 
 def test_montar_fontes_respeita_a_flag():
-    base = dict(hubspot_token="t", hubspot_webhook_secret="s", database_url="x")
+    base = dict(hubspot_token="t", hubspot_webhook_secret="s", metricas_token="m", database_url="x")
     http = httpx.AsyncClient()
     assert [f.nome for f in montar_fontes(http, Settings(**base))] == ["brasilapi"]
     ativa = Settings(

@@ -7,10 +7,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Dependências com versões e hashes fixos (requirements.lock); o pacote em si
+# entra sem resolver dependências de novo.
+COPY requirements.lock ./
+RUN pip install --require-hashes -r requirements.lock
+
 COPY pyproject.toml ./
 COPY app ./app
 COPY scripts ./scripts
-RUN pip install .
+RUN pip install --no-deps .
 
 COPY alembic.ini ./
 
@@ -23,6 +28,7 @@ CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]
 # Imagem usada pelo docker compose para rodar os testes.
 FROM base AS dev
 USER root
-RUN pip install ".[dev]"
+COPY requirements-dev.lock ./
+RUN pip install --require-hashes -r requirements-dev.lock
 COPY tests ./tests
 USER appuser

@@ -8,6 +8,7 @@ import os
 
 os.environ.setdefault("HUBSPOT_TOKEN", "token-de-teste")
 os.environ.setdefault("HUBSPOT_WEBHOOK_SECRET", "segredo-de-teste")
+os.environ.setdefault("METRICAS_TOKEN", "token-metricas-de-teste")
 os.environ.setdefault(
     "DATABASE_URL",
     os.environ.get("TEST_DATABASE_URL", "postgresql+psycopg2://invalido@localhost:1/nada"),

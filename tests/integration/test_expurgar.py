@@ -71,3 +71,48 @@ def test_cli_expurgar(sessao, engine, monkeypatch, capsys):
     assert capsys.readouterr().out.strip() == "1 evento(s) apagados"  # sem IDs de contato
     with pytest.raises(SystemExit):
         main(["--dias", "0"])
+
+
+def test_cli_sem_criterio_usa_retencao_dias(sessao, engine, monkeypatch, capsys):
+    import app.db.session as db_session
+    from app.config import get_settings
+
+    _evento(sessao, "30", dias_atras=200)
+    _evento(sessao, "31", dias_atras=100)
+    monkeypatch.setattr(db_session, "get_sessionmaker", lambda: sessionmaker(bind=engine))
+    assert get_settings().retencao_dias == 180
+    assert main([]) == 0
+    assert capsys.readouterr().out.strip() == "1 evento(s) apagados"
+    assert [e.hubspot_contact_id for e in sessao.scalars(select(EnriquecimentoEvento))] == ["31"]
+
+
+def test_continuo_repete_e_sobrevive_a_falha(monkeypatch):
+    import scripts.expurgar as mod
+
+    chamadas, esperas = [], []
+
+    def _executar(dias, contatos, dry_run):
+        chamadas.append(dias)
+        if len(chamadas) == 1:
+            raise RuntimeError("banco fora")
+        return 0
+
+    monkeypatch.setattr(mod, "_executar", _executar)
+    monkeypatch.setattr(mod.time, "sleep", esperas.append)
+    mod.executar_continuo(180, 3600.0, ciclos=3)
+    assert chamadas == [180, 180, 180]
+    assert esperas == [3600.0, 3600.0]
+
+
+def test_cli_continuo_rejeita_contatos():
+    with pytest.raises(SystemExit):
+        main(["--continuo", "--contatos", "1"])
+
+
+def test_cli_continuo_usa_configuracao(monkeypatch):
+    import scripts.expurgar as mod
+
+    recebido = {}
+    monkeypatch.setattr(mod, "executar_continuo", lambda d, s: recebido.update(dias=d, seg=s))
+    assert main(["--continuo"]) == 0
+    assert recebido == {"dias": 180, "seg": 168 * 3600}

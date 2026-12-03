@@ -67,6 +67,7 @@ def test_metricas_calculadas(sessao):
 
 
 def _settings(**kwargs):
+    kwargs.setdefault("metricas_token", "m")
     return Settings(hubspot_token="t", hubspot_webhook_secret="s", database_url="x", **kwargs)
 
 
@@ -77,7 +78,7 @@ def test_endpoint_metricas(client, sessao):
         provedor_dominio_url="https://p.test/{dominio}", provedor_dominio_api_key="k",
         provedor_dominio_mapa_campos={"setor": "s"}, limite_consumo_mensal_provedor=10,
     )
-    resp = client.get("/metricas")
+    resp = client.get("/metricas", headers={"Authorization": "Bearer m"})
     assert resp.status_code == 200
     corpo = resp.json()
     assert corpo["eventos_por_status"]["concluido"] == 3

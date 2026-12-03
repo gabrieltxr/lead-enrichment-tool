@@ -4,7 +4,7 @@ from pydantic import ValidationError
 from app.config import Settings
 from app.fontes.provedor_dominio import PRESETS
 
-BASE = dict(hubspot_token="t", hubspot_webhook_secret="s", database_url="x")
+BASE = dict(hubspot_token="t", hubspot_webhook_secret="s", metricas_token="m", database_url="x")
 PERSONALIZADO = dict(
     fonte_dominio_ativa=True,
     provedor_dominio_preset="personalizado",

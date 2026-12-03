@@ -67,7 +67,7 @@ class BrasilAPIFalsa:
 @pytest.fixture
 def settings():
     return Settings(
-        hubspot_token="t", hubspot_webhook_secret="s", database_url="x", max_tentativas=3
+        hubspot_token="t", hubspot_webhook_secret="s", metricas_token="m", database_url="x", max_tentativas=3
     )
 
 

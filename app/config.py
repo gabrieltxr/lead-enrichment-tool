@@ -19,7 +19,8 @@ class Settings(BaseSettings):
     webhook_url_publica: str | None = None
     janela_assinatura_segundos: int = Field(default=300, gt=0)
     # Versões de assinatura aceitas, separadas por vírgula (v1, v2, v3).
-    assinaturas_aceitas: str = "v3,v1"
+    # Padrão só v3: é a única com timestamp (protege contra replay).
+    assinaturas_aceitas: str = "v3"
 
     database_url: str
 
@@ -69,8 +70,13 @@ class Settings(BaseSettings):
     provedor_dominio_limite_taxa: int | None = Field(default=None, ge=1)
     provedor_dominio_janela_taxa_segundos: float | None = Field(default=None, gt=0)
 
-    # Token exigido em GET /metricas (Authorization: Bearer ...). Vazio = aberto.
-    metricas_token: SecretStr | None = None
+    # Token exigido em GET /metricas (Authorization: Bearer ...). Obrigatório.
+    metricas_token: SecretStr
+
+    # Retenção da auditoria (LGPD): eventos finalizados há mais de RETENCAO_DIAS
+    # são apagados pelo expurgo, que roda a cada EXPURGO_INTERVALO_HORAS.
+    retencao_dias: int = Field(default=180, ge=1)
+    expurgo_intervalo_horas: float = Field(default=168, gt=0)
 
     max_tentativas: int = Field(default=5, ge=1)
     worker_intervalo_segundos: float = Field(default=5.0, gt=0)
@@ -79,10 +85,11 @@ class Settings(BaseSettings):
     worker_reserva_segundos: int = Field(default=600, ge=30)
     log_level: str = "INFO"
 
-    @field_validator("hubspot_token", "hubspot_webhook_secret")
+    @field_validator("hubspot_token", "hubspot_webhook_secret", "metricas_token")
     @classmethod
     def _exigir_segredo(cls, valor: SecretStr) -> SecretStr:
-        # Com o client secret vazio, qualquer um calcula uma assinatura válida.
+        # Com o client secret vazio, qualquer um calcula uma assinatura válida;
+        # com o token de métricas vazio, o endpoint ficaria aberto.
         if not valor.get_secret_value().strip():
             raise ValueError("não pode ser vazio")
         return valor

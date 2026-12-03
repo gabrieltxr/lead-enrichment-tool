@@ -132,8 +132,6 @@ def health(sessao: SessaoDep) -> JSONResponse:
 
 
 def _autorizar_metricas(settings: Settings, authorization: str | None) -> None:
-    if settings.metricas_token is None or not settings.metricas_token.get_secret_value():
-        return
     esperado = f"Bearer {settings.metricas_token.get_secret_value()}"
     if not authorization or not hmac.compare_digest(authorization.encode(), esperado.encode()):
         raise HTTPException(status_code=401, detail="token inválido")

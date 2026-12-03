@@ -45,10 +45,10 @@ criadas pelo worker se não existirem.
 | v1 | `X-HubSpot-Signature` (versão `v1` ou ausente) | SHA-256 hex de secret + corpo | Assinaturas de webhook de apps |
 | v2 | `X-HubSpot-Signature`, versão `v2` | SHA-256 hex de secret + método + URI + corpo | Ação "Send a webhook" de workflows |
 
-`ASSINATURAS_ACEITAS` (padrão `v3,v1`) define quais valem. Se a requisição traz
-v3, só a v3 é verificada. A v1 não tem timestamp e não protege contra replay;
-a idempotência por contato limita o efeito. Quando você confirmar qual versão sua
-conta envia, restrinja a lista a ela.
+`ASSINATURAS_ACEITAS` (padrão `v3`) define quais valem. Se a requisição traz
+v3, só a v3 é verificada. A v1 não tem timestamp e não protege contra replay
+(a idempotência por contato limita o efeito): só acrescente `v1` ou `v2` se
+o seu HubSpot não enviar `X-HubSpot-Signature-v3`.
 
 **Plano Starter:** a ação de webhook de workflow exige Data Hub Professional ou
 Enterprise, então no Starter use um app com assinatura de webhook para criação
@@ -204,8 +204,7 @@ com as outras fontes. O contador zera sozinho na virada do mês.
 
 ## Métricas
 
-`GET /metricas` (com `METRICAS_TOKEN` definido, exige
-`Authorization: Bearer <token>`). Só contagens, nenhum dado de lead:
+`GET /metricas` exige `Authorization: Bearer <METRICAS_TOKEN>`. Só contagens, nenhum dado de lead:
 
 ```json
 {
@@ -249,8 +248,8 @@ e o provedor por domínio a `PROVEDOR_DOMINIO_LIMITE_TAXA` chamadas por
 Pré-requisitos: Docker com Compose, ou Python 3.12 e um PostgreSQL 16.
 
 ```bash
-cp .env.example .env          # preencha HUBSPOT_WEBHOOK_SECRET e HUBSPOT_TOKEN
-docker compose up --build     # sobe db, roda as migrações e a API em :8080
+cp .env.example .env          # preencha HUBSPOT_WEBHOOK_SECRET, HUBSPOT_TOKEN e METRICAS_TOKEN
+docker compose up --build     # sobe db, migrações, API em :8080, worker e expurgo
 curl localhost:8080/health
 ```
 
@@ -258,7 +257,8 @@ Sem Docker:
 
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
+pip install --require-hashes -r requirements-dev.lock
+pip install --no-deps -e .
 alembic upgrade head          # usa DATABASE_URL
 uvicorn app.main:app --reload --port 8080
 ```
@@ -292,7 +292,21 @@ falha se divergirem.
 ## Variáveis de ambiente
 
 Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`,
-`DATABASE_URL`. As migrações só precisam de `DATABASE_URL`.
+`METRICAS_TOKEN`, `DATABASE_URL`. As migrações só precisam de `DATABASE_URL`.
+
+## Dependências fixadas (lockfile)
+
+`pyproject.toml` declara as faixas aceitas; `requirements.lock` (produção) e
+`requirements-dev.lock` (com as de teste) fixam a versão exata e o hash de cada
+pacote, e a imagem Docker instala com `--require-hashes`. Os lockfiles são
+universais (Linux, macOS e Windows, Python 3.12). Para atualizar, depois de
+mudar o `pyproject.toml` ou periodicamente para pegar correções de segurança:
+
+```bash
+uv pip compile pyproject.toml --universal --python-version 3.12 --generate-hashes -o requirements.lock
+uv pip compile pyproject.toml --extra dev --universal --python-version 3.12 --generate-hashes -o requirements-dev.lock
+pip-audit -r requirements.lock   # opcional: confere advisories conhecidos
+```
 
 ## Dependências fora da lista da especificação
 
@@ -319,29 +333,50 @@ Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`,
   executivos): só dados da empresa.
 - Atenção: a razão social de MEI costuma conter o nome (e às vezes o CPF) do
   titular, ou seja, é dado pessoal.
-- Retenção: `python -m scripts.expurgar --dias N` apaga eventos finalizados há
-  mais de N dias (com seus campos e consultas, em cascata) e
-  `python -m scripts.expurgar --contatos ID...` atende um pedido de eliminação do
-  titular. Ambos aceitam `--dry-run`. O prazo é decisão do controlador: o script
-  não tem padrão e precisa ser agendado para valer. Os dados já gravados no
-  HubSpot não são afetados.
-- **Pendente:** definir o responsável e a base legal do tratamento antes de
-  rodar em produção, e o contrato (operador de dados) com a Apollo antes de
-  ligar `FONTE_DOMINIO_ATIVA`. Só a organização é consultada; o serviço não usa
-  os endpoints de pessoas da Apollo.
+- Retenção: eventos finalizados há mais de `RETENCAO_DIAS` (padrão 180) são
+  apagados, com seus campos e consultas, em cascata. No docker compose o
+  serviço `expurgo` faz isso na subida e a cada `EXPURGO_INTERVALO_HORAS`
+  (padrão 168, semanal). Em outro ambiente, agende
+  `python -m scripts.expurgar` (cron ou job do orquestrador) semanalmente.
+  `python -m scripts.expurgar --contatos ID...` atende um pedido de eliminação
+  do titular; `--dias N` e `--dry-run` servem para conferir ou rodar à mão. Os
+  dados já gravados no HubSpot não são afetados: a eliminação lá segue o
+  processo do próprio HubSpot.
+- Só a organização é consultada na Apollo; o serviço não usa os endpoints de
+  pessoas.
+
+### Responsáveis (preencha antes de rodar em produção)
+
+Este repositório é um modelo: a empresa que o usa é a **controladora** dos
+dados e indica os responsáveis. Preencha a tabela na sua cópia (há os mesmos
+campos, comentados, no `.env.example`):
+
+| Papel | Preencha |
+| --- | --- |
+| Controladora (razão social e CNPJ) | _a preencher_ |
+| Encarregado (DPO): pessoa da empresa ou serviço terceirizado | _a preencher_ |
+| Canal de contato dos titulares (e-mail ou formulário) | _a preencher_ |
+| Base legal do tratamento (ex.: legítimo interesse, com teste de balanceamento registrado) | _a preencher_ |
+| Contrato com a Apollo (operador, transferência internacional) antes de ligar `FONTE_DOMINIO_ATIVA` | _a preencher_ |
+
+Microempresas, EPPs e startups podem ser dispensadas de nomear encarregado
+(Resolução CD/ANPD nº 2/2022), mas continuam obrigadas a manter um canal de
+contato com os titulares. A dispensa não vale para tratamento de alto risco, e
+o enriquecimento de leads com dados de terceiros pode se enquadrar nisso:
+confirme com a assessoria jurídica antes de contar com ela.
 
 ## Segurança
 
 - O webhook só aceita requisições assinadas pelo HubSpot (versões em
   `ASSINATURAS_ACEITAS`), com corpo de até 1 MiB (acima disso, 413).
   `HUBSPOT_WEBHOOK_SECRET` e `HUBSPOT_TOKEN` vazios impedem a inicialização.
-- A v1 não tem timestamp e não protege contra replay; a idempotência por
-  contato limita o efeito. Se o seu app envia `X-HubSpot-Signature-v3`, use
-  `ASSINATURAS_ACEITAS=v3`.
+- Por padrão só a assinatura v3 (com timestamp) é aceita. A v1 não protege
+  contra replay; só a habilite se o HubSpot não enviar v3.
 - `PROVEDOR_DOMINIO_URL` precisa ser `https://` e não pode ter `{dominio}` no
   host: o domínio vem do e-mail do lead, e a chave da API vai em cada chamada.
-- `/docs`, `/redoc` e `/openapi.json` estão desligados. Defina `METRICAS_TOKEN`
-  em produção; sem ele, `GET /metricas` (só contagens) fica aberto.
+- `/docs`, `/redoc` e `/openapi.json` estão desligados. `METRICAS_TOKEN` é
+  obrigatório: vazio impede a inicialização.
+- Dependências instaladas pelo lockfile com hashes (`--require-hashes`).
 - No docker compose, o Postgres só escuta em `127.0.0.1` e a senha vem de
   `POSTGRES_PASSWORD` (padrão `leads`, só para desenvolvimento). A API escuta
   em HTTP na porta 8080: em produção, exponha só por um proxy com TLS.

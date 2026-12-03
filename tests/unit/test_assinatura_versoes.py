@@ -85,15 +85,15 @@ def test_sem_nenhuma_assinatura_e_rejeitada():
 
 
 def _settings(**kwargs):
-    return Settings(hubspot_token="t", hubspot_webhook_secret="s", database_url="x", **kwargs)
+    return Settings(hubspot_token="t", hubspot_webhook_secret="s", metricas_token="m", database_url="x", **kwargs)
 
 
 def test_config_normaliza_versoes():
     assert _settings(assinaturas_aceitas=" V3, v1 ").versoes_assinatura == {"v1", "v3"}
 
 
-def test_config_padrao_aceita_v3_e_v1():
-    assert _settings().versoes_assinatura == {"v1", "v3"}
+def test_config_padrao_aceita_so_v3():
+    assert _settings().versoes_assinatura == {"v3"}
 
 
 @pytest.mark.parametrize("valor", ["", "v4", "v3,abc"])

@@ -62,6 +62,23 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Retenção (LGPD): apaga eventos finalizados há mais de RETENCAO_DIAS (180),
+  # na subida e depois a cada EXPURGO_INTERVALO_HORAS (168 = semanal).
+  expurgo:
+    build:
+      context: .
+      target: base
+    env_file: .env
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATABASE_URL: postgresql+psycopg2://leads:${POSTGRES_PASSWORD:-leads}@db:5432/leads
+    command: ["python", "-m", "scripts.expurgar", "--continuo"]
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
   tests:
     build:
       context: .

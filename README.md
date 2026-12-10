@@ -1,251 +1,229 @@
-# Enriquecimento automático de leads (HubSpot)
+# Enriquecimento de leads e painel de funil (HubSpot)
 
-Serviço que recebe eventos de criação de contato do HubSpot, enriquece o
-contato com fontes externas e grava o resultado de volta no CRM, com auditoria
-no PostgreSQL.
+Projeto que enriquece automaticamente os contatos criados no HubSpot com dados de empresa (CNPJ e domínio) e acompanha o funil de vendas com alertas de negócios parados em um painel Power BI.
 
-**Estado atual: Fase 3 (segunda fonte e observabilidade).** O webhook grava
-cada contato criado como `pendente`; o worker lê o contato no HubSpot, consulta
-a BrasilAPI pelo CNPJ e, se ligada, uma fonte paga por domínio (com limite
-mensal), aplica as regras de confiança, grava as propriedades e uma nota e
-registra cada campo e cada consulta na auditoria. `GET /metricas` expõe os
-indicadores de operação.
+Este README é o material de apoio para o Claude Code. Ele descreve o que já existe, o que está planejado e as regras que não devem ser alteradas sem revisão.
 
-Este repositório é um **blueprint**: nada depende de uma conta específica. Os
-nomes das propriedades e o mapeamento de campos são configuráveis
-(`PROPRIEDADE_*`, `MAPA_PROPRIEDADES`), e as propriedades de controle são
-criadas pelo worker se não existirem.
+> Os blocos marcados com **TODO** dependem de informações que ainda não foram levantadas (principalmente do painel de funil). Preencha antes de pedir mudanças nessas partes.
 
-## Como funciona a ingestão
+---
 
-`POST /webhooks/hubspot`
+## 1. Visão geral
 
-1. Valida a assinatura do HubSpot pela versão que a requisição traz (ver
-   [Assinatura e plano do HubSpot](#assinatura-e-plano-do-hubspot)). Falha: **401**.
-2. Valida o corpo (lista de 1 a 1000 eventos com `eventId`, `subscriptionType`
-   e `objectId`). Falha: **422**. A assinatura é checada antes, então um corpo
-   inválido sem assinatura recebe 401.
-3. Grava só eventos `contact.creation`, um por contato
-   (`INSERT ... ON CONFLICT DO NOTHING` sobre `hubspot_contact_id`). Reenvios do
-   HubSpot não duplicam linhas. Outros tipos de evento são ignorados.
-4. Responde 200 com `{"recebidos", "gravados", "duplicados", "ignorados"}`.
-   Nada é processado de forma síncrona.
+O sistema tem dois componentes que se completam:
 
-`GET /health` responde 200 quando o banco responde, 503 caso contrário.
+| Componente | Função | Estado |
+|---|---|---|
+| **Serviço de enriquecimento** (este repositório) | Recebe contatos novos do HubSpot, consulta fontes externas, grava os dados de volta no CRM e registra auditoria | Fase 3 concluída (BrasilAPI + fonte paga opcional por domínio + observabilidade) |
+| **Painel de funil com alertas** | Mostra o funil por etapa, identifica negócios parados e dispara alertas, usando os campos enriquecidos para priorizar | TODO: confirmar status e stack |
 
-> **Atrás de proxy (Cloud Run, load balancer):** a assinatura inclui a URL que
-> o HubSpot chamou. Defina `WEBHOOK_URL_PUBLICA` com a URL exata cadastrada no
-> app, senão o esquema/host vistos pelo serviço podem diferir e tudo vira 401.
+Ponto de ligação: os dados gravados pelo enriquecimento (porte, setor, região, origem e data do enriquecimento) viram propriedades do HubSpot. O painel lê essas propriedades para segmentar o funil e decidir a prioridade de cada alerta.
 
-## Assinatura e plano do HubSpot
+---
 
-| Versão | Headers | Cálculo | Quem envia |
-| --- | --- | --- | --- |
-| v3 | `X-HubSpot-Signature-v3`, `X-HubSpot-Request-Timestamp` | HMAC-SHA256 base64 de método + URI + corpo + timestamp; timestamp com mais de `JANELA_ASSINATURA_SEGUNDOS` é rejeitado | Versão atual documentada |
-| v1 | `X-HubSpot-Signature` (versão `v1` ou ausente) | SHA-256 hex de secret + corpo | Assinaturas de webhook de apps |
-| v2 | `X-HubSpot-Signature`, versão `v2` | SHA-256 hex de secret + método + URI + corpo | Ação "Send a webhook" de workflows |
+## 2. Arquitetura
 
-`ASSINATURAS_ACEITAS` (padrão `v3`) define quais valem. Se a requisição traz
-v3, só a v3 é verificada. A v1 não tem timestamp e não protege contra replay
-(a idempotência por contato limita o efeito): só acrescente `v1` ou `v2` se
-o seu HubSpot não enviar `X-HubSpot-Signature-v3`.
-
-**Plano Starter:** a ação de webhook de workflow exige Data Hub Professional ou
-Enterprise, então no Starter use um app com assinatura de webhook para criação
-de contato (`contact.creation`, ou `object.creation` com `objectType: contact`).
-Desde 26/10/2026 o HubSpot não cria mais apps privados legados; crie o app na
-nova plataforma de desenvolvedor (projects). O secret de validação é o client
-secret do app. Limites da API no Starter: 100 requisições a cada 10 s por app e
-250.000 por dia por conta.
-
-## Worker
-
-```bash
-python -m app.servicos.worker      # ou o serviço `worker` do docker compose
+```
+HubSpot (contact.creation)
+   │  webhook assinado
+   ▼
+POST /webhooks/hubspot ──► PostgreSQL (fila de eventos + auditoria)
+                               │  SELECT ... FOR UPDATE SKIP LOCKED
+                               ▼
+                         Worker (python -m app.servicos.worker)
+                               │
+              ┌────────────────┼──────────────────────┐
+              ▼                ▼                      ▼
+         BrasilAPI        Fonte por domínio      Lê/grava contato
+         (CNPJ, grátis)   (opcional, paga)       no HubSpot + nota
+                               │
+                               ▼
+                   Regras de confiança → propriedades no HubSpot
+                               │
+                               ▼
+              HubSpot (negócios e contatos) ──► Painel de funil (Power BI)
+                                                    │
+                                                    ▼
+                                         Alertas de negócios parados
 ```
 
-Ao iniciar, cria no HubSpot as propriedades `origem_enriquecimento` (texto) e
-`data_enriquecimento` (data) se faltarem, e avisa se alguma propriedade de
-`MAPA_PROPRIEDADES` não existe na conta. Depois, em loop:
+Princípios:
+- **Nada é processado de forma síncrona na ingestão.** O webhook só grava na fila e responde.
+- **Idempotência em todas as escritas.** Reprocessar um evento não duplica dados.
+- **Escrita no HubSpot e auditoria na mesma transação lógica.** Se a escrita falhar, a auditoria é desfeita.
 
-1. Reserva até `WORKER_TAMANHO_LOTE` eventos com `SELECT ... FOR UPDATE SKIP
-   LOCKED`, marca `processando`, soma 1 em `tentativas` e reserva o evento por
-   `WORKER_RESERVA_SEGUNDOS`. Se o worker cair, o evento volta para a fila
-   quando a reserva vence. Vários workers podem rodar juntos.
-2. Lê o contato, normaliza o domínio do e-mail (ignorando provedores como
-   gmail.com e hotmail.com) e o CNPJ da propriedade `PROPRIEDADE_CNPJ`
-   (dígitos verificadores conferidos).
-3. Consulta cada fonte aplicável. A BrasilAPI só roda com CNPJ válido, tem
-   timeout de 10 s e até 4 tentativas com backoff exponencial em timeout, falha
-   de rede, 429 e 5xx. CNPJ não encontrado (404) não é erro.
-4. Aplica as regras (abaixo), grava as propriedades e a auditoria na mesma
-   transação: se a escrita no HubSpot falhar, a auditoria é desfeita.
-5. Cria uma nota no contato listando campos e fontes, **sem os valores**.
+---
+
+## 3. Serviço de enriquecimento
+
+### 3.1 Ingestão
+
+`POST /webhooks/hubspot`
+- Valida a assinatura do HubSpot. Falha: 401.
+- Valida o corpo (lista de 1 a 1000 eventos com `eventId`, `subscriptionType` e `objectId`). Falha: 422.
+- Grava apenas eventos `contact.creation`, um por contato. Reenvios não duplicam linhas (`ON CONFLICT DO NOTHING` sobre `hubspot_contact_id`).
+- Responde 200 com `{"recebidos", "gravados", "duplicados", "ignorados"}`.
+
+`GET /health`: 200 se o banco responde, 503 caso contrário.
+
+Atrás de proxy (Cloud Run, load balancer), defina `WEBHOOK_URL_PUBLICA` com a URL exata cadastrada no app do HubSpot. A assinatura inclui essa URL.
+
+### 3.2 Assinatura
+
+| Versão | Headers | Quem envia |
+|---|---|---|
+| v3 | `X-HubSpot-Signature-v3`, `X-HubSpot-Request-Timestamp` | Versão atual (padrão) |
+| v1 | `X-HubSpot-Signature` | Assinaturas de webhook de apps |
+| v2 | `X-HubSpot-Signature` (versão v2) | Ação "Send a webhook" de workflows |
+
+- `ASSINATURAS_ACEITAS` define quais valem (padrão: só v3).
+- v1 e v2 não protegem contra replay. Habilite só se o HubSpot não enviar v3.
+- Plano Starter: use app com assinatura de webhook para `contact.creation`. A ação de workflow exige Data Hub Professional ou Enterprise.
+- Desde 26/10/2026 o HubSpot não cria mais apps privados legados. Crie o app na plataforma de desenvolvedor (projects). O secret é o client secret do app.
+- Limites no Starter: 100 requisições a cada 10 s por app e 250.000 por dia por conta.
+
+### 3.3 Worker
+
+Ao iniciar:
+- Cria no HubSpot as propriedades de controle `origem_enriquecimento` (texto) e `data_enriquecimento` (data), se faltarem.
+- Avisa se alguma propriedade de `MAPA_PROPRIEDADES` não existir na conta.
+
+Em loop:
+1. Reserva até `WORKER_TAMANHO_LOTE` eventos com `SELECT ... FOR UPDATE SKIP LOCKED`, incrementa `tentativas` e reserva o evento por `WORKER_RESERVA_SEGUNDOS`. Se o worker cair, o evento volta à fila quando a reserva vence. Vários workers podem rodar juntos.
+2. Lê o contato. Normaliza o domínio do e-mail, ignorando provedores genéricos (gmail.com, hotmail.com etc.). Lê o CNPJ de `PROPRIEDADE_CNPJ` e confere os dígitos verificadores.
+3. Consulta as fontes aplicáveis (ver 3.4 e 3.5).
+4. Aplica as regras de gravação (ver 3.6) e grava propriedades e auditoria.
+5. Cria uma nota no contato listando campos e fontes, sem os valores.
 6. Marca `concluido`.
 
-Em caso de falha, o evento volta para `pendente` com espera de 1, 2, 4... min
-(até 1 h). Ao atingir `MAX_TENTATIVAS`, ou num erro permanente (ex.: contato
-não existe, HTTP 4xx), vira `erro` com a mensagem.
+Falhas: o evento volta a `pendente` com espera de 1, 2, 4... min (até 1 h). Ao atingir `MAX_TENTATIVAS`, ou num erro permanente (contato inexistente, HTTP 4xx), vira `erro` com a mensagem.
 
-### Regras de gravação
+### 3.4 Fonte gratuita: BrasilAPI
 
-| Situação | Grava? | `motivo` na auditoria |
-| --- | --- | --- |
+- Roda só com CNPJ válido.
+- Timeout de 10 s, até 4 tentativas com backoff em timeout, falha de rede, 429 e 5xx.
+- CNPJ não encontrado (404) não é erro.
+- Limite: 3 requisições por segundo.
+
+### 3.5 Fonte paga por domínio (opcional)
+
+Desligada por padrão (`FONTE_DOMINIO_ATIVA=false`). Roda depois da BrasilAPI: se a gratuita falhar, o evento volta à fila sem gastar consulta paga.
+
+Preset padrão: **Apollo** (Organization Enrichment), que cobre empresas de qualquer país.
+- Ligar: `FONTE_DOMINIO_ATIVA=true`, `PROVEDOR_DOMINIO_API_KEY`, `LIMITE_CONSUMO_MENSAL_PROVEDOR`.
+- Chamada: `GET https://api.apollo.io/api/v1/organizations/enrich?domain={dominio}`, com header `x-api-key`. Custa 1 crédito por consulta.
+- Limites observados na conta de teste: 50 por minuto, 200 por hora, 600 por dia. Ajuste com `PROVEDOR_DOMINIO_LIMITE_TAXA` e `PROVEDOR_DOMINIO_JANELA_TAXA_SEGUNDOS`.
+- Campos extraídos: `nome_empresa`, `site`, `setor`, `pais`, `municipio`, `uf`, `cep`, `endereco`, além de `linkedin_empresa`, `num_funcionarios`, `receita_anual`, `ano_fundacao` e `descricao` (estes últimos só vão para a auditoria, a menos que sejam mapeados).
+- Domínio desconhecido (200 com `{}`, 404 ou 204) é tratado como "sem dados", mas conta no consumo.
+- 401 e 403 viram erro permanente do evento, para o problema aparecer logo.
+
+Outro provedor: `PROVEDOR_DOMINIO_PRESET=personalizado` com `PROVEDOR_DOMINIO_URL`, `PROVEDOR_DOMINIO_API_KEY`, `PROVEDOR_DOMINIO_MAPA_CAMPOS` (JSON campo interno → caminho na resposta). Para um preset fixo, inclua uma entrada em `PRESETS` (`app/fontes/provedor_dominio.py`) e no `Literal` de `provedor_dominio_preset`.
+
+### 3.6 Regras de gravação
+
+| Situação | Grava? | Motivo na auditoria |
+|---|---|---|
 | Confiança abaixo de `CONFIANCA_MINIMA` (0.70) | não | `confianca_baixa` |
 | Campo sem propriedade em `MAPA_PROPRIEDADES` | não | `sem_mapeamento` |
 | Propriedade vazia no HubSpot | sim | `campo_vazio` |
-| Valor atual não foi gravado pelo serviço (manual) | **nunca** | `campo_manual` |
-| Valor atual é a última gravação do serviço e a nova confiança é maior | sim | `confianca_maior` |
+| Valor atual foi preenchido manualmente | **nunca** | `campo_manual` |
+| Valor atual foi gravado pelo serviço e a nova confiança é maior | sim | `confianca_maior` |
 | Idem, com confiança igual ou menor | não | `confianca_nao_maior` |
 | Valor atual já é o novo valor | não | `ja_aplicado` / `valor_igual_existente` |
 
-CNPJ exato tem confiança 1.00. `origem_enriquecimento` recebe as fontes que
-gravaram algo e `data_enriquecimento` a data da gravação.
+- CNPJ exato tem confiança 1.00. Domínio exato tem `PROVEDOR_DOMINIO_CONFIANCA` (padrão 0.85).
+- Quando duas fontes gravam a mesma propriedade, vence a maior confiança.
+- A proteção de campo manual compara por propriedade: valor gravado pelo próprio serviço, por qualquer fonte, não conta como manual.
+- `origem_enriquecimento` recebe as fontes que gravaram algo. `data_enriquecimento` recebe a data da gravação.
+- Campo só vai para o HubSpot se estiver em `MAPA_PROPRIEDADES`.
 
-### Idempotência
+### 3.7 Idempotência e reprocessamento
 
-Processar o mesmo evento de novo não duplica nada: a auditoria tem chave única
-`(evento_id, campo, fonte)` com upsert, a nota só é criada se
-`hubspot_nota_id` estiver vazio, e valores já gravados não são regravados.
+- Auditoria com chave única `(evento_id, campo, fonte)`, com upsert.
+- Nota criada só se `hubspot_nota_id` estiver vazio.
+- Valores já gravados não são regravados.
 
-### Reprocessar eventos com erro
-
+Reprocessar eventos com erro:
 ```bash
 python -m scripts.reprocessar --todos --dry-run
 python -m scripts.reprocessar --ids 12 15
 ```
+Os eventos voltam a `pendente` com `tentativas` zerado.
 
-Volta os eventos para `pendente` com `tentativas` zerado.
+### 3.8 Controle de consumo mensal
 
-## Fonte por domínio (paga, opcional)
+A tabela `consumo_fonte` guarda um contador por fonte e mês (UTC). Antes de cada consulta paga, o worker incrementa o contador com uma única instrução `INSERT ... ON CONFLICT DO UPDATE ... WHERE consultas < limite`. Assim, vários workers nunca ultrapassam o limite.
+- Cada consulta feita conta, com ou sem dados, inclusive novas tentativas.
+- Ao atingir o limite, a fonte é pulada e o motivo `limite_atingido` vai para a auditoria e o log. O evento segue com as outras fontes.
+- O contador zera na virada do mês.
 
-Desligada por padrão (`FONTE_DOMINIO_ATIVA=false`). O provedor padrão é a
-**Apollo** ([Organization Enrichment](https://docs.apollo.io/reference/organization-enrichment)),
-que cobre empresas de qualquer país. O código não depende dela: a fonte parte
-de um preset (`PROVEDOR_DOMINIO_PRESET`) e cada `PROVEDOR_DOMINIO_*` definido
-sobrescreve o valor do preset. Trocar de provedor é trocar variáveis de
-ambiente.
+---
 
-**Ligar com a Apollo:**
+## 4. Painel de funil com alertas
 
-```bash
-FONTE_DOMINIO_ATIVA=true
-PROVEDOR_DOMINIO_API_KEY=...            # chave com acesso a organizations/enrich
-LIMITE_CONSUMO_MENSAL_PROVEDOR=1000     # créditos por mês que você aceita gastar
-```
+**TODO: preencher esta seção.** Pontos a definir:
+- Stack do painel: Power BI conectado ao PostgreSQL de auditoria, à API do HubSpot ou a um export?
+- Fonte dos negócios e das etapas do funil: conector HubSpot, export ou tabela intermediária?
+- Regra de "negócio parado": dias sem movimentação por etapa, com limite por segmento?
+- Canal do alerta: Teams, WhatsApp, e-mail ou Slack?
+- Ferramenta de automação do alerta: Power Automate, n8n ou o próprio worker?
 
-O preset `apollo` chama `GET https://api.apollo.io/api/v1/organizations/enrich?domain={dominio}`
-com o header `x-api-key` (1 crédito por consulta), limita a 200 chamadas por
-hora e extrai os campos abaixo. A conta de teste mostrou, nos headers
-`x-rate-limit-*`, 50 por minuto, 200 por hora e 600 por dia; picos acima de 50
-por minuto recebem 429 e são repetidos com backoff. Ajuste ao seu plano com
-`PROVEDOR_DOMINIO_LIMITE_TAXA`/`PROVEDOR_DOMINIO_JANELA_TAXA_SEGUNDOS`, e
-mantenha `LIMITE_CONSUMO_MENSAL_PROVEDOR` dentro dos créditos do plano.
+### 4.1 Campos enriquecidos usados pelo painel
 
-| Campo interno | Caminho na resposta | Propriedade padrão no HubSpot |
-| --- | --- | --- |
-| `nome_empresa` | `organization.name` | `company` |
-| `site` | `organization.website_url` | `website` |
-| `setor` | `organization.industry` | `industry` |
-| `pais` | `organization.country` | `country` |
-| `municipio`, `uf`, `cep`, `endereco` | `organization.city`, `.state`, `.postal_code`, `.street_address` | `city`, `state`, `zip`, `address` |
-| `linkedin_empresa`, `num_funcionarios`, `receita_anual`, `ano_fundacao`, `descricao` | `organization.linkedin_url`, `.estimated_num_employees`, `.annual_revenue`, `.founded_year`, `.short_description` | só auditoria (mapeie em `MAPA_PROPRIEDADES` se quiser) |
+Propriedades que o enriquecimento grava (ver `MAPA_PROPRIEDADES`): `origem_enriquecimento`, `data_enriquecimento`, e as que forem mapeadas (por exemplo `company`, `industry`, `city`, `state`, `numberofemployees`).
 
-Telefones da resposta são ignorados. Testado com chave real em 27/11/2026:
-um domínio que a Apollo não conhece responde **200 com corpo `{}`**, tratado
-como "sem dados", e também conta no uso (por isso o contador mensal conta toda
-consulta). `annual_revenue` vem como número decimal (`150000000.0`) e é gravado
-como inteiro. 401 (chave inválida) e 403 (chave sem acesso ao endpoint) viram erro
-permanente do evento, para o problema aparecer logo.
+**TODO:** confirmar a lista final de propriedades usadas pelo painel e propor as novas (por exemplo, uma nota de fit de 0 a 1 calculada a partir de porte e setor). Propriedades novas precisam ser criadas no HubSpot e mapeadas antes de aparecer no painel.
 
-**Outro provedor** (`PROVEDOR_DOMINIO_PRESET=personalizado`):
+### 4.2 Regras de alerta (proposta)
 
-| Variável | Para quê |
-| --- | --- |
-| `PROVEDOR_DOMINIO_URL` | URL de consulta com o marcador `{dominio}` (obrigatória) |
-| `PROVEDOR_DOMINIO_API_KEY` | Chave do provedor (obrigatória) |
-| `PROVEDOR_DOMINIO_HEADER_AUTH` / `PROVEDOR_DOMINIO_PREFIXO_AUTH` | Header e prefixo da chave. Padrão `Authorization: Bearer <chave>` |
-| `PROVEDOR_DOMINIO_MAPA_CAMPOS` | JSON campo interno → caminho na resposta, ex. `{"setor": "empresa.setor", "cidade_sede": "enderecos.0.cidade"}` (obrigatório) |
-| `PROVEDOR_DOMINIO_NOME` | Nome da fonte na auditoria, em `origem_enriquecimento` e nas métricas |
-| `PROVEDOR_DOMINIO_LIMITE_TAXA` / `PROVEDOR_DOMINIO_JANELA_TAXA_SEGUNDOS` | Limite de taxa (padrão 2 por segundo) |
+- Negócio parado além do limite da etapa dispara alerta.
+- O limite varia por segmento: negócio de fit alto e porte grande alerta antes; fit baixo entra só no relatório semanal.
+- Alerta sem reenvio: cada negócio gera um alerta por janela configurável, para não poluir o canal.
 
-Valem para os dois: `PROVEDOR_DOMINIO_CONFIANCA` (padrão 0.85: domínio exato,
-abaixo do CNPJ exato), `PROVEDOR_DOMINIO_CAMINHO_CONFIANCA` (opcional: caminho
-de um score 0 a 1 da resposta; vale o menor) e `LIMITE_CONSUMO_MENSAL_PROVEDOR`.
+**TODO:** validar com o time comercial.
 
-Para adicionar um preset para outro provedor, inclua uma entrada em `PRESETS`
-(`app/fontes/provedor_dominio.py`) e no `Literal` de `provedor_dominio_preset`.
+### 4.3 Feedback loop
 
-Para um campo do provedor ir para o HubSpot, ele também precisa estar em
-`MAPA_PROPRIEDADES` (ex.: `"num_funcionarios": "numberofemployees"`). Sem isso
-ele só vai para a auditoria (`sem_mapeamento`). Quando a BrasilAPI e o provedor
-gravam a mesma propriedade (ex.: `razao_social` e `nome_empresa` em `company`),
-vence a maior confiança (CNPJ exato, 1.00). A proteção de campo manual compara
-por propriedade: um valor que o próprio serviço gravou, por qualquer fonte, não
-conta como manual.
+Cruzar negócios parados e fechados por faixa de fit e porte mostra se o score de enriquecimento prevê conversão. Use isso para ajustar as regras de confiança e o score.
 
-- Só é consultada quando o e-mail tem domínio corporativo (gmail.com e
-  similares são ignorados).
-- Timeout de 10 s, até 3 tentativas em timeout, falha de rede, 429 e 5xx. 404 ou
-  204 é "domínio desconhecido", não erro. 401/403 é erro permanente.
-- Roda depois da BrasilAPI: se a fonte gratuita falhar, o evento volta para a
-  fila sem gastar consulta paga.
+---
 
-### Controle de consumo mensal
+## 5. Configuração
 
-A tabela `consumo_fonte` guarda um contador por fonte e mês (AAAA-MM, UTC). Antes
-de cada consulta o worker soma 1 com `INSERT ... ON CONFLICT DO UPDATE ... WHERE
-consultas < limite`, numa única instrução: vários workers em paralelo nunca
-passam do limite. Cada consulta feita conta uma unidade, com ou sem dados (é
-como os provedores costumam cobrar), inclusive novas tentativas de um evento
-que falhou. Ao atingir o limite, a fonte é pulada, o motivo vai para
-`enriquecimento_consulta` (`limite_atingido`) e para o log, e o evento segue
-com as outras fontes. O contador zera sozinho na virada do mês.
+### 5.1 Variáveis principais
 
-## Métricas
+Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`, `METRICAS_TOKEN`, `DATABASE_URL`. Vazias, as três primeiras impedem a inicialização.
 
-`GET /metricas` exige `Authorization: Bearer <METRICAS_TOKEN>`. Só contagens, nenhum dado de lead:
+| Variável | Para quê | Padrão |
+|---|---|---|
+| `PROPRIEDADE_CNPJ` | Propriedade do HubSpot com o CNPJ | TODO: confirmar |
+| `MAPA_PROPRIEDADES` | Campo interno → propriedade do HubSpot | vazio (sem mapeamento) |
+| `CONFIANCA_MINIMA` | Confiança mínima para gravar | 0.70 |
+| `ASSINATURAS_ACEITAS` | Versões de assinatura aceitas | v3 |
+| `JANELA_ASSINATURA_SEGUNDOS` | Tolerância do timestamp da v3 | ver `.env.example` |
+| `WEBHOOK_URL_PUBLICA` | URL exata cadastrada no app (atrás de proxy) | vazio |
+| `WORKER_TAMANHO_LOTE` / `WORKER_RESERVA_SEGUNDOS` | Tamanho do lote e reserva do evento | ver `.env.example` |
+| `MAX_TENTATIVAS` | Tentativas antes de virar `erro` | ver `.env.example` |
+| `FONTE_DOMINIO_ATIVA` | Liga a fonte paga | false |
+| `LIMITE_CONSUMO_MENSAL_PROVEDOR` | Créditos por mês que se aceita gastar | ver `.env.example` |
+| `RETENCAO_DIAS` | Dias até apagar eventos finalizados | 180 |
+| `EXPURGO_INTERVALO_HORAS` | Intervalo do expurgo automático | 168 |
 
-```json
-{
-  "eventos_por_status": {"pendente": 1, "processando": 0, "concluido": 3, "erro": 1},
-  "fontes": {
-    "brasilapi": {"consultas": 4, "com_dados": 2, "sem_dados": 1, "erro": 1,
-                  "limite_atingido": 0, "taxa_sucesso": 0.5}
-  },
-  "leads_com_pelo_menos_3_campos": {"concluidos": 3, "com_3_campos_ou_mais": 1, "percentual": 33.33},
-  "consumo_mensal": {"mes": "2026-11", "fontes": {"apollo": {"consultas": 1, "limite": 1000, "restante": 999}}}
-}
-```
+### 5.2 Métricas
 
-- **Taxa de sucesso por fonte:** consultas que trouxeram pelo menos um campo,
-  dividido por consultas feitas (`com_dados + sem_dados + erro`). Pulos por
-  limite aparecem em `limite_atingido` e não entram na conta. Vale o último
-  resultado de cada fonte em cada evento (tabela `enriquecimento_consulta`).
-- **Leads com pelo menos três campos:** eventos `concluido` com três ou mais
-  campos distintos preenchidos pelo enriquecimento (`aplicado = true` na
-  auditoria), sobre o total de concluídos. `null` quando ainda não há base.
+`GET /metricas` exige `Authorization: Bearer <METRICAS_TOKEN>`. Retorna somente contagens, sem dado de lead:
+- `eventos_por_status`: pendente, processando, concluido, erro.
+- `fontes`: consultas, com dados, sem dados, erro, limite atingido e taxa de sucesso por fonte.
+- `leads_com_pelo_menos_3_campos`: percentual de concluídos com três ou mais campos preenchidos.
+- `consumo_mensal`: consultas, limite e restante da fonte paga no mês.
 
-## Logs
+Taxa de sucesso = consultas que trouxeram pelo menos um campo ÷ consultas feitas (com dados + sem dados + erro). Pulos por limite não entram na conta.
 
-JSON em uma linha por evento, com `evento_id`, `hubspot_contact_id`, `fonte`,
-resultado e contagens. Nunca nome, e-mail ou telefone. Como proteção extra, o
-formatador troca por `[removido]` campos com nomes de dados pessoais ou de
-segredos (`email`, `nome`, `telefone`, `token`, `api_key`...) e mascara, na
-mensagem, nos valores e no traceback, qualquer coisa com cara de e-mail,
-telefone, CPF/CNPJ ou token `Bearer`. Os logs do uvicorn passam pelo mesmo
-formatador, e os do httpx (que trazem URLs) só aparecem a partir de WARNING.
+---
 
-### Limites de API
+## 6. Execução local
 
-O cliente do HubSpot limita a 90 requisições a cada 10 s (o Starter permite
-100 por app) e repete 429 com backoff. A BrasilAPI é limitada a 3 por segundo
-e o provedor por domínio a `PROVEDOR_DOMINIO_LIMITE_TAXA` chamadas por
-`PROVEDOR_DOMINIO_JANELA_TAXA_SEGUNDOS` (Apollo: 200 por hora).
-
-## Execução local
-
-Pré-requisitos: Docker com Compose, ou Python 3.12 e um PostgreSQL 16.
+Pré-requisitos: Docker com Compose, ou Python 3.12 e PostgreSQL 16.
 
 ```bash
 cp .env.example .env          # preencha HUBSPOT_WEBHOOK_SECRET, HUBSPOT_TOKEN e METRICAS_TOKEN
@@ -254,7 +232,6 @@ curl localhost:8080/health
 ```
 
 Sem Docker:
-
 ```bash
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install --require-hashes -r requirements-dev.lock
@@ -263,11 +240,11 @@ alembic upgrade head          # usa DATABASE_URL
 uvicorn app.main:app --reload --port 8080
 ```
 
-## Testes
+Worker em separado: `python -m app.servicos.worker`.
 
-Testes unitários não precisam de banco. Os de integração usam um PostgreSQL
-real apontado por `TEST_DATABASE_URL` e recriam o schema a cada execução, então
-**use um banco só para testes**. Sem essa variável eles são ignorados (skip).
+### Testes
+
+Testes unitários não precisam de banco. Os de integração usam um PostgreSQL real apontado por `TEST_DATABASE_URL` e recriam o schema a cada execução. Use um banco só para testes.
 
 ```bash
 docker compose up -d db
@@ -276,119 +253,106 @@ TEST_DATABASE_URL=postgresql+psycopg2://leads:leads@localhost:5432/leads_test py
 docker compose --profile tests run --rm tests
 ```
 
-O compose cria o banco `leads_test` na primeira subida do volume
-(`docker/initdb/`).
+Cobertura mínima de 80%.
 
-## Migrações
+### Migrações
 
 ```bash
 alembic upgrade head
 alembic revision -m "descrição"   # nova migração em app/db/migrations/versions/
 ```
 
-Um teste compara os modelos SQLAlchemy com o schema gerado pelas migrações e
-falha se divergirem.
+Um teste compara os modelos SQLAlchemy com o schema gerado pelas migrações e falha se divergirem.
 
-## Variáveis de ambiente
+### Dependências
 
-Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`,
-`METRICAS_TOKEN`, `DATABASE_URL`. As migrações só precisam de `DATABASE_URL`.
-
-## Dependências fixadas (lockfile)
-
-`pyproject.toml` declara as faixas aceitas; `requirements.lock` (produção) e
-`requirements-dev.lock` (com as de teste) fixam a versão exata e o hash de cada
-pacote, e a imagem Docker instala com `--require-hashes`. Os lockfiles são
-universais (Linux, macOS e Windows, Python 3.12). Para atualizar, depois de
-mudar o `pyproject.toml` ou periodicamente para pegar correções de segurança:
+`pyproject.toml` declara as faixas aceitas. `requirements.lock` e `requirements-dev.lock` fixam versão e hash. A imagem instala com `--require-hashes`.
 
 ```bash
 uv pip compile pyproject.toml --universal --python-version 3.12 --generate-hashes -o requirements.lock
 uv pip compile pyproject.toml --extra dev --universal --python-version 3.12 --generate-hashes -o requirements-dev.lock
-pip-audit -r requirements.lock   # opcional: confere advisories conhecidos
+pip-audit -r requirements.lock   # opcional
 ```
 
-## Dependências fora da lista da especificação
+---
 
-| Pacote | Motivo |
-| --- | --- |
-| `alembic` | Exigido pela própria especificação para as migrações (seção 6). |
-| `pydantic-settings` | Desde o Pydantic v2, `BaseSettings` vive neste pacote oficial. |
-| `psycopg2-binary` | Mesmo driver `psycopg2`, distribuído com wheels; evita compilar libpq na imagem. Trocar por `psycopg2` se a política de deploy exigir build a partir do fonte. |
-| `pytest-cov` (dev) | Medir a cobertura mínima de 80% pedida na seção 9. |
+## 7. Dados, tabelas e LGPD
 
-## Tabelas além das duas da especificação
+### Tabelas
 
-| Tabela | Motivo |
-| --- | --- |
-| `enriquecimento_consulta` | Resultado de cada fonte por evento (`com_dados`, `sem_dados`, `erro`, `limite_atingido` e o motivo). Necessária para a taxa de sucesso por fonte, porque `enriquecimento_campo` só tem os campos encontrados, não as consultas vazias ou com falha. |
-| `consumo_fonte` | Contador mensal atômico da fonte paga. Contar a partir de `enriquecimento_consulta` não serve: ela guarda só o último resultado por evento (subcontaria novas tentativas) e não permite reservar a consulta sem condição de corrida. |
+- `eventos` (fila): status (`pendente`, `processando`, `concluido`, `erro`) com CHECK no banco, `tentativas`, reserva e mensagem de erro.
+- `enriquecimento_campo` (auditoria): uma linha por campo e fonte, com confiança `NUMERIC(3,2)` entre 0 e 1, motivo e flag `aplicado`.
+- `enriquecimento_consulta`: resultado de cada fonte por evento. Necessária para a taxa de sucesso, porque a auditoria de campos não registra consultas vazias ou com falha.
+- `consumo_fonte`: contador mensal atômico da fonte paga.
 
-## LGPD
+### LGPD
 
-- Logs só têm IDs; a nota no HubSpot não contém valores.
-- Sócios (QSA) e telefones da resposta da BrasilAPI são descartados.
-- O provedor por domínio recebe só o domínio corporativo, nunca o e-mail. Não
-  mapeie em `PROVEDOR_DOMINIO_MAPA_CAMPOS` campos de pessoas (contatos,
-  executivos): só dados da empresa.
-- Atenção: a razão social de MEI costuma conter o nome (e às vezes o CPF) do
-  titular, ou seja, é dado pessoal.
-- Retenção: eventos finalizados há mais de `RETENCAO_DIAS` (padrão 180) são
-  apagados, com seus campos e consultas, em cascata. No docker compose o
-  serviço `expurgo` faz isso na subida e a cada `EXPURGO_INTERVALO_HORAS`
-  (padrão 168, semanal). Em outro ambiente, agende
-  `python -m scripts.expurgar` (cron ou job do orquestrador) semanalmente.
-  `python -m scripts.expurgar --contatos ID...` atende um pedido de eliminação
-  do titular; `--dias N` e `--dry-run` servem para conferir ou rodar à mão. Os
-  dados já gravados no HubSpot não são afetados: a eliminação lá segue o
-  processo do próprio HubSpot.
-- Só a organização é consultada na Apollo; o serviço não usa os endpoints de
-  pessoas.
+- Logs contêm somente IDs. O formatador substitui por `[removido]` campos como e-mail, nome, telefone e token, e mascara e-mails, telefones, CPF/CNPJ e tokens Bearer que aparecerem em mensagens.
+- A nota no HubSpot não contém valores.
+- Sócios (QSA) e telefones da BrasilAPI são descartados.
+- O provedor por domínio recebe apenas o domínio corporativo, nunca o e-mail. Não mapeie campos de pessoas (contatos, executivos) em `PROVEDOR_DOMINIO_MAPA_CAMPOS`. Só dados de empresa.
+- Razão social de MEI costuma conter nome ou CPF do titular, ou seja, é dado pessoal.
+- **Retenção:** eventos finalizados há mais de `RETENCAO_DIAS` são apagados em cascata. O serviço `expurgo` faz isso no compose. Em outro ambiente, agende `python -m scripts.expurgar` semanalmente.
+- **Pedido de eliminação de titular:** `python -m scripts.expurgar --contatos ID...`. Os dados já gravados no HubSpot seguem o processo do próprio HubSpot.
 
-### Responsáveis (preencha antes de rodar em produção)
+### Responsáveis (preencher antes de produção)
 
-Este repositório é um modelo: a empresa que o usa é a **controladora** dos
-dados e indica os responsáveis. Preencha a tabela na sua cópia (há os mesmos
-campos, comentados, no `.env.example`):
+| Papel | Preencher |
+|---|---|
+| Controladora (razão social e CNPJ) | TODO |
+| Encarregado (DPO) | TODO |
+| Canal de contato dos titulares | TODO |
+| Base legal do tratamento (com teste de balanceamento, se for legítimo interesse) | TODO |
+| Contrato com a Apollo (operador e transferência internacional) | TODO, antes de `FONTE_DOMINIO_ATIVA=true` |
 
-| Papel | Preencha |
-| --- | --- |
-| Controladora (razão social e CNPJ) | _a preencher_ |
-| Encarregado (DPO): pessoa da empresa ou serviço terceirizado | _a preencher_ |
-| Canal de contato dos titulares (e-mail ou formulário) | _a preencher_ |
-| Base legal do tratamento (ex.: legítimo interesse, com teste de balanceamento registrado) | _a preencher_ |
-| Contrato com a Apollo (operador, transferência internacional) antes de ligar `FONTE_DOMINIO_ATIVA` | _a preencher_ |
+Microempresas, EPPs e startups podem ser dispensadas de nomear encarregado (Resolução CD/ANPD nº 2/2022), mas continuam obrigadas a manter canal com os titulares. A dispensa não vale para tratamento de alto risco. O enriquecimento com dados de terceiros pode se enquadrar nisso: confirme com a assessoria jurídica.
 
-Microempresas, EPPs e startups podem ser dispensadas de nomear encarregado
-(Resolução CD/ANPD nº 2/2022), mas continuam obrigadas a manter um canal de
-contato com os titulares. A dispensa não vale para tratamento de alto risco, e
-o enriquecimento de leads com dados de terceiros pode se enquadrar nisso:
-confirme com a assessoria jurídica antes de contar com ela.
+---
 
-## Segurança
+## 8. Segurança
 
-- O webhook só aceita requisições assinadas pelo HubSpot (versões em
-  `ASSINATURAS_ACEITAS`), com corpo de até 1 MiB (acima disso, 413).
-  `HUBSPOT_WEBHOOK_SECRET` e `HUBSPOT_TOKEN` vazios impedem a inicialização.
-- Por padrão só a assinatura v3 (com timestamp) é aceita. A v1 não protege
-  contra replay; só a habilite se o HubSpot não enviar v3.
-- `PROVEDOR_DOMINIO_URL` precisa ser `https://` e não pode ter `{dominio}` no
-  host: o domínio vem do e-mail do lead, e a chave da API vai em cada chamada.
-- `/docs`, `/redoc` e `/openapi.json` estão desligados. `METRICAS_TOKEN` é
-  obrigatório: vazio impede a inicialização.
-- Dependências instaladas pelo lockfile com hashes (`--require-hashes`).
-- No docker compose, o Postgres só escuta em `127.0.0.1` e a senha vem de
-  `POSTGRES_PASSWORD` (padrão `leads`, só para desenvolvimento). A API escuta
-  em HTTP na porta 8080: em produção, exponha só por um proxy com TLS.
+- O webhook só aceita requisições assinadas pelo HubSpot, com corpo de até 1 MiB (acima disso, 413).
+- Por padrão só a v3 é aceita.
+- `PROVEDOR_DOMINIO_URL` precisa ser `https://` e não pode ter `{dominio}` no host. O domínio vem do e-mail do lead, e a chave vai em cada chamada.
+- `/docs`, `/redoc` e `/openapi.json` estão desligados.
+- Postgres do compose escuta só em `127.0.0.1`. A senha vem de `POSTGRES_PASSWORD` (padrão `leads`, só para desenvolvimento).
+- A API escuta em HTTP na porta 8080. Em produção, exponha só por proxy com TLS.
+- Container roda como usuário não root (uid 10001) e respeita `$PORT`.
 
-## Decisões da Fase 1
+---
 
-- **Idempotência da ingestão por contato.** A tabela tem restrição única em
-  `hubspot_contact_id`. O `eventId` do HubSpot não tem garantia de unicidade,
-  e um contato só é criado uma vez. Se no futuro for preciso re-enriquecer um
-  contato por outro tipo de evento, essa restrição precisa ser revista.
-- **`status` com CHECK** (`pendente`, `processando`, `concluido`, `erro`) e
-  **`confianca` NUMERIC(3,2) entre 0 e 1**, validados no banco.
-- **Logs em JSON** só com IDs; campos como `email`, `nome` e `telefone` são
-  substituídos por `[removido]` se alguém os passar por engano.
-- O container roda como usuário não root (uid 10001) e respeita `$PORT`.
+## 9. Decisões de projeto (não reverter sem revisão)
+
+1. **Idempotência de ingestão por contato.** Restrição única em `hubspot_contact_id`. O `eventId` do HubSpot não garante unicidade. Se um dia for preciso re-enriquecer por outro tipo de evento, essa restrição precisa ser revista.
+2. **Campo manual é intocável.** Valor não gravado pelo serviço nunca é sobrescrito.
+3. **Webhook não processa síncrono.** A ingestão só grava na fila.
+4. **Assinatura v3 por padrão.** v1 e v2 são exceções, com justificativa documentada.
+5. **Fonte paga só depois da gratuita**, com contador mensal atômico.
+6. **Nada de valor de lead em log ou nota.**
+7. **Fonte paga só com dados de empresa.** Nunca endpoints de pessoas.
+
+---
+
+## 10. Para o Claude Code
+
+Ao trabalhar neste repositório:
+- Leia a seção 9 antes de mudar a lógica de regras, idempotência ou assinatura.
+- Qualquer mudança em modelo SQLAlchemy exige migração Alembic. O teste de paridade falha caso contrário.
+- Nunca adicione dado pessoal a log, nota do HubSpot ou mapeamento de fonte paga.
+- Novas fontes entram por preset ou por classe em `app/fontes/`, nunca com `if` espalhado pelo worker.
+- Propriedade nova do HubSpot: criar no HubSpot, incluir em `MAPA_PROPRIEDADES` e atualizar a seção 4.1 deste README.
+- Testes: rodar unitários sempre. Integração só com `TEST_DATABASE_URL` apontando para um banco descartável.
+- Não rodar nada que chame a Apollo sem confirmação: cada consulta consome crédito.
+
+---
+
+## 11. Pendências
+
+- [ ] Preencher a seção 4 (painel de funil, stack, regras de alerta).
+- [ ] Definir e criar propriedades de fit e porte no HubSpot.
+- [ ] Confirmar o valor de `PROPRIEDADE_CNPJ` na conta.
+- [ ] Assinar contrato com a Apollo antes de ligar a fonte paga.
+- [ ] Preencher a tabela de responsáveis (seção 7).
+- [ ] Validar com a assessoria jurídica a base legal e a dispensa de DPO.
+- [ ] Configurar o proxy com TLS e `WEBHOOK_URL_PUBLICA` no ambiente de produção.
+- [ ] Agendar o expurgo fora do compose, se o deploy não usar o serviço.

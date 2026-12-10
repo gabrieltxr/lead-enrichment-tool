@@ -170,7 +170,9 @@ A tabela `consumo_fonte` guarda um contador por fonte e mês (UTC). Antes de cad
 
 ### 4.1 Campos enriquecidos usados pelo painel
 
-Propriedades que o enriquecimento grava (ver `MAPA_PROPRIEDADES`): `origem_enriquecimento`, `data_enriquecimento`, e as que forem mapeadas (por exemplo `company`, `industry`, `city`, `state`, `numberofemployees`).
+Propriedades que o enriquecimento grava (ver `MAPA_PROPRIEDADES`): `origem_enriquecimento`, `data_enriquecimento`, e as que forem mapeadas Com o mapa padrão: `company`, `industry`, `city`, `state`, `zip`, `address`, `website` e `country`.
+
+Porte (`porte`, da BrasilAPI) e número de funcionários (`num_funcionarios`, da Apollo) hoje só vão para a auditoria. Para o painel usá-los, mapeie cada um para uma propriedade do HubSpot (por exemplo `numberofemployees`) em `MAPA_PROPRIEDADES`.
 
 **TODO:** confirmar a lista final de propriedades usadas pelo painel e propor as novas (por exemplo, uma nota de fit de 0 a 1 calculada a partir de porte e setor). Propriedades novas precisam ser criadas no HubSpot e mapeadas antes de aparecer no painel.
 
@@ -196,8 +198,8 @@ Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`, `M
 
 | Variável | Para quê | Padrão |
 |---|---|---|
-| `PROPRIEDADE_CNPJ` | Propriedade do HubSpot com o CNPJ | TODO: confirmar |
-| `MAPA_PROPRIEDADES` | Campo interno → propriedade do HubSpot | vazio (sem mapeamento) |
+| `PROPRIEDADE_CNPJ` | Propriedade do HubSpot com o CNPJ | `cnpj` (TODO: confirmar o nome na conta) |
+| `MAPA_PROPRIEDADES` | Campo interno → propriedade do HubSpot (JSON) | `razao_social`/`nome_empresa`→`company`, `municipio`→`city`, `uf`→`state`, `cep`→`zip`, `endereco`→`address`, `cnae_principal`/`setor`→`industry`, `site`→`website`, `pais`→`country` |
 | `CONFIANCA_MINIMA` | Confiança mínima para gravar | 0.70 |
 | `ASSINATURAS_ACEITAS` | Versões de assinatura aceitas | v3 |
 | `JANELA_ASSINATURA_SEGUNDOS` | Tolerância do timestamp da v3 | ver `.env.example` |
@@ -253,7 +255,11 @@ TEST_DATABASE_URL=postgresql+psycopg2://leads:leads@localhost:5432/leads_test py
 docker compose --profile tests run --rm tests
 ```
 
-Cobertura mínima de 80%.
+Cobertura mínima de 80%. O `pytest` puro não mede cobertura; para conferir (com `TEST_DATABASE_URL` definida, já que sem banco os testes de integração são pulados):
+
+```bash
+pytest --cov=app --cov-fail-under=80
+```
 
 ### Migrações
 
@@ -280,7 +286,7 @@ pip-audit -r requirements.lock   # opcional
 
 ### Tabelas
 
-- `eventos` (fila): status (`pendente`, `processando`, `concluido`, `erro`) com CHECK no banco, `tentativas`, reserva e mensagem de erro.
+- `enriquecimento_evento` (fila): status (`pendente`, `processando`, `concluido`, `erro`) com CHECK no banco, `tentativas`, reserva e mensagem de erro.
 - `enriquecimento_campo` (auditoria): uma linha por campo e fonte, com confiança `NUMERIC(3,2)` entre 0 e 1, motivo e flag `aplicado`.
 - `enriquecimento_consulta`: resultado de cada fonte por evento. Necessária para a taxa de sucesso, porque a auditoria de campos não registra consultas vazias ou com falha.
 - `consumo_fonte`: contador mensal atômico da fonte paga.

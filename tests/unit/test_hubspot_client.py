@@ -206,3 +206,46 @@ async def test_ler_associacoes_aceita_207_de_negocio_sem_associacao():
     cliente, http = _cliente(handler)
     async with http:
         assert await cliente.ler_associacoes("deals", "contacts", ["1"]) == {}
+
+
+async def test_ler_contatos_em_lote():
+    pedidos = []
+
+    def handler(request):
+        corpo = json.loads(request.content)
+        pedidos.append((request.url.path, corpo))
+        return httpx.Response(200, json={"results": [
+            {"id": i["id"], "properties": {"faixa_fit": "alto"}} for i in corpo["inputs"]
+        ]})
+
+    cliente, http = _cliente(handler)
+    async with http:
+        mapa = await cliente.ler_contatos([str(i) for i in range(150)], ["faixa_fit"])
+    assert [p for p, _ in pedidos] == ["/crm/v3/objects/contacts/batch/read"] * 2
+    assert [len(c["inputs"]) for _, c in pedidos] == [100, 50]
+    assert mapa["149"] == {"faixa_fit": "alto"}
+
+
+async def test_propriedades_e_atualizacao_de_negocios():
+    pedidos = []
+
+    def handler(request):
+        pedidos.append((request.method, request.url.path, request.content))
+        if request.method == "GET":
+            return httpx.Response(200, json={"results": [{"name": "dealname"}]})
+        return httpx.Response(200, json={"status": "COMPLETE", "results": []})
+
+    cliente, http = _cliente(handler)
+    async with http:
+        assert await cliente.listar_propriedades_negocio() == {"dealname"}
+        await cliente.criar_propriedade_negocio({"name": "faixa_fit"})
+        await cliente.atualizar_negocios({"2": {"faixa_fit": "alto"}, "1": {"faixa_fit": "baixo"}})
+    assert [(m, p) for m, p, _ in pedidos] == [
+        ("GET", "/crm/v3/properties/deals"),
+        ("POST", "/crm/v3/properties/deals"),
+        ("POST", "/crm/v3/objects/deals/batch/update"),
+    ]
+    assert json.loads(pedidos[2][2]) == {"inputs": [
+        {"id": "1", "properties": {"faixa_fit": "baixo"}},
+        {"id": "2", "properties": {"faixa_fit": "alto"}},
+    ]}

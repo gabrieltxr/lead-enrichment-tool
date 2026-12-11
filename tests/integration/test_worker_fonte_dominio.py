@@ -186,7 +186,7 @@ async def test_mesma_propriedade_por_fontes_diferentes_nao_vira_campo_manual(eng
     assert contato["company"] == "OPEN KNOWLEDGE BRASIL"
     assert contato["website"] == "http://www.apollo.io"
     assert contato["country"] == "United States"
-    assert contato["origem_enriquecimento"] == "apollo,brasilapi"
+    assert contato["origem_enriquecimento"] == "apollo,brasilapi,calculo"
     campos = _campos(sessao, evento_id)
     assert campos["nome_empresa"].motivo == "confianca_nao_maior"
     assert not any(c.motivo == "campo_manual" for c in campos.values())

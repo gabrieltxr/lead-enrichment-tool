@@ -185,11 +185,32 @@ Rodar um ciclo à mão: `python -m app.servicos.funil --uma-vez`.
 
 ### 4.1 Campos enriquecidos usados pelo painel
 
-Propriedades que o enriquecimento grava (ver `MAPA_PROPRIEDADES`): `origem_enriquecimento`, `data_enriquecimento`, e as que forem mapeadas Com o mapa padrão: `company`, `industry`, `city`, `state`, `zip`, `address`, `website` e `country`.
+Propriedades que o enriquecimento grava no contato (ver `MAPA_PROPRIEDADES`): `origem_enriquecimento`, `data_enriquecimento`, e as que forem mapeadas. Com o mapa padrão: `company`, `industry`, `city`, `state`, `zip`, `address`, `website`, `country`, e as três calculadas abaixo.
 
-Porte (`porte`, da BrasilAPI) e número de funcionários (`num_funcionarios`, da Apollo) hoje só vão para a auditoria. Para o painel usá-los, mapeie cada um para uma propriedade do HubSpot (por exemplo `numberofemployees`) em `MAPA_PROPRIEDADES`.
+O Starter não tem propriedade calculada, então o serviço calcula porte e fit (`app/servicos/fit.py`) a partir do que as fontes trouxeram. Os três campos passam pelas mesmas regras dos demais: auditoria com fonte `calculo`, confiança mínima e proteção de campo manual. A confiança de cada um é a menor entre as dos campos usados. O worker cria as propriedades no contato se faltarem.
 
-**TODO:** confirmar a lista final de propriedades usadas pelo painel e propor as novas (por exemplo, uma nota de fit de 0 a 1 calculada a partir de porte e setor). Propriedades novas precisam ser criadas no HubSpot e mapeadas antes de aparecer no painel.
+| Propriedade | Tipo | Como é calculada |
+|---|---|---|
+| `faixa_porte` | Seleção: micro, pequena, media, grande | `porte` da BrasilAPI (ME = micro, EPP = pequena). Para DEMAIS ou sem CNPJ, `num_funcionarios` da Apollo pelas faixas do Sebrae para comércio e serviços (até 9, 10 a 49, 50 a 99, 100 ou mais). DEMAIS sem número de funcionários = media. |
+| `fit_score` | Número de 0 a 1 | Média ponderada das notas de porte, setor (termos procurados no CNAE ou no setor, sem acento) e UF, conforme `FIT_REGRAS`. Só a UF não basta: exige porte ou setor. |
+| `faixa_fit` | Seleção: alto, medio, baixo | Cortes de `FIT_REGRAS` sobre o `fit_score`. |
+
+`FIT_REGRAS` é o perfil de cliente ideal e é de cada empresa. O padrão é só um exemplo genérico (porte maior e setores de tecnologia pesam mais):
+
+```json
+{"pesos": {"porte": 0.5, "setor": 0.3, "uf": 0.2},
+ "porte": {"micro": 0.2, "pequena": 0.5, "media": 0.8, "grande": 1.0},
+ "setor": {"software": 1.0, "programas de computador": 1.0, "tecnologia": 1.0, "technology": 1.0,
+           "informacao": 0.9, "consultoria": 0.8, "consulting": 0.8, "*": 0.4},
+ "uf": {"SP": 1.0, "RJ": 0.8, "MG": 0.8, "PR": 0.8, "SC": 0.8, "RS": 0.8, "*": 0.5},
+ "cortes": {"alto": 0.7, "medio": 0.45}}
+```
+
+`*` é a nota padrão de setor e UF. Os pesos não precisam somar 1. Uma regra inválida impede a inicialização.
+
+No funil, cada negócio recebe `faixa_porte`, `fit_score` e `faixa_fit` do contato associado, e guarda em `faixa_fit_inicial` a primeira faixa vista, para o feedback loop da seção 4.3. Com `FUNIL_GRAVAR_FIT_NO_NEGOCIO=true`, a faixa também é gravada no próprio negócio do HubSpot (propriedade criada se faltar), para filtrar o quadro do pipeline. Isso exige o escopo `crm.objects.deals.write`. Se alguém mudar a faixa à mão no negócio, o serviço não sobrescreve.
+
+O número de funcionários (`num_funcionarios`) continua só na auditoria e entra no cálculo da faixa de porte. A propriedade de contato `numemployees` do HubSpot é uma lista de faixas fixas, que não bate com essas faixas.
 
 ### 4.2 Regras de alerta (proposta)
 
@@ -214,7 +235,8 @@ Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`, `M
 | Variável | Para quê | Padrão |
 |---|---|---|
 | `PROPRIEDADE_CNPJ` | Propriedade do HubSpot com o CNPJ | `cnpj` (TODO: confirmar o nome na conta) |
-| `MAPA_PROPRIEDADES` | Campo interno → propriedade do HubSpot (JSON) | `razao_social`/`nome_empresa`→`company`, `municipio`→`city`, `uf`→`state`, `cep`→`zip`, `endereco`→`address`, `cnae_principal`/`setor`→`industry`, `site`→`website`, `pais`→`country` |
+| `MAPA_PROPRIEDADES` | Campo interno → propriedade do HubSpot (JSON) | `razao_social`/`nome_empresa`→`company`, `municipio`→`city`, `uf`→`state`, `cep`→`zip`, `endereco`→`address`, `cnae_principal`/`setor`→`industry`, `site`→`website`, `pais`→`country`, e `faixa_porte`, `fit_score` e `faixa_fit` com o mesmo nome |
+| `FIT_REGRAS` | Perfil de cliente ideal para o fit (JSON, seção 4.1) | exemplo genérico |
 | `CONFIANCA_MINIMA` | Confiança mínima para gravar | 0.70 |
 | `ASSINATURAS_ACEITAS` | Versões de assinatura aceitas | v3 |
 | `JANELA_ASSINATURA_SEGUNDOS` | Tolerância do timestamp da v3 | ver `.env.example` |
@@ -229,6 +251,7 @@ Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`, `M
 | `FUNIL_PIPELINES` | IDs dos pipelines sincronizados, separados por vírgula | vazio (todos) |
 | `FUNIL_INTERVALO_MINUTOS` | Intervalo da sincronização incremental | 15 |
 | `FUNIL_RECONCILIACAO_HORAS` | Intervalo da leitura completa | 24 |
+| `FUNIL_GRAVAR_FIT_NO_NEGOCIO` | Grava a faixa de fit no negócio do HubSpot | false |
 
 ### 5.2 Métricas
 
@@ -376,7 +399,7 @@ Ao trabalhar neste repositório:
 ## 11. Pendências
 
 - [ ] Preencher a seção 4 (painel de funil, stack, regras de alerta).
-- [ ] Definir e criar propriedades de fit e porte no HubSpot.
+- [ ] Ajustar `FIT_REGRAS` ao perfil de cliente ideal de cada empresa.
 - [ ] Confirmar o valor de `PROPRIEDADE_CNPJ` na conta.
 - [ ] Assinar contrato com a Apollo antes de ligar a fonte paga.
 - [ ] Preencher a tabela de responsáveis (seção 7).

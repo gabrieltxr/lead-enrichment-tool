@@ -2,7 +2,8 @@
 
 Só escreve o que o projeto permite: propriedades de enriquecimento do contato
 (e da empresa, se usado), as propriedades customizadas de controle e notas.
-Negócios e pipelines são só lidos (sincronização do funil).
+Negócios e pipelines são lidos pela sincronização do funil; no negócio, só a
+faixa de fit é gravada, e só com FUNIL_GRAVAR_FIT_NO_NEGOCIO=true.
 """
 
 from datetime import UTC, datetime
@@ -169,3 +170,33 @@ class ClienteHubSpot:
                     for destino in item.get("to", [])
                 ]
         return mapa
+
+    async def ler_contatos(self, ids: list[str], propriedades: list[str]) -> dict[str, dict]:
+        """Propriedades de vários contatos: id -> propriedades."""
+        mapa: dict[str, dict] = {}
+        for i in range(0, len(ids), 100):
+            resposta = await self._requisitar(
+                "POST", "/crm/v3/objects/contacts/batch/read",
+                json={"inputs": [{"id": id_} for id_ in ids[i:i + 100]],
+                      "properties": propriedades},
+            )
+            for item in resposta.json().get("results", []):
+                mapa[str(item["id"])] = item.get("properties", {})
+        return mapa
+
+    async def listar_propriedades_negocio(self) -> set[str]:
+        resposta = await self._requisitar("GET", "/crm/v3/properties/deals")
+        return {p["name"] for p in resposta.json().get("results", [])}
+
+    async def criar_propriedade_negocio(self, definicao: dict) -> None:
+        await self._requisitar("POST", "/crm/v3/properties/deals", json=definicao)
+
+    async def atualizar_negocios(self, propriedades_por_id: dict[str, dict[str, str]]) -> None:
+        """Atualiza negócios em lote (até 100 por requisição)."""
+        itens = sorted(propriedades_por_id.items())
+        for i in range(0, len(itens), 100):
+            await self._requisitar(
+                "POST", "/crm/v3/objects/deals/batch/update",
+                json={"inputs": [{"id": id_, "properties": props}
+                                 for id_, props in itens[i:i + 100]]},
+            )

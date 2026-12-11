@@ -26,6 +26,7 @@ from app.fontes.provedor_dominio import FonteProvedorDominio
 from app.hubspot.client import ClienteHubSpot
 from app.hubspot.schemas import definicoes_propriedades_controle
 from app.servicos import consumo
+from app.servicos.fit import FONTE_CALCULO, campos_calculados, definicoes_propriedades_fit
 from app.servicos.normalizacao import dominio_do_email, normalizar_cnpj
 from app.servicos.regras import Decisao, GravacaoAnterior, decidir
 from app.utils.logging import configurar_logging
@@ -73,10 +74,15 @@ class Worker:
         """Cria as propriedades de controle que faltarem e avisa sobre o mapa."""
         s = self.settings
         existentes = await self.hubspot.listar_propriedades_contato()
-        for definicao in definicoes_propriedades_controle(s.propriedade_origem, s.propriedade_data):
+        definicoes = [
+            *definicoes_propriedades_controle(s.propriedade_origem, s.propriedade_data),
+            *definicoes_propriedades_fit(s.mapa_propriedades),
+        ]
+        for definicao in definicoes:
             if definicao["name"] not in existentes:
                 await self.hubspot.criar_propriedade_contato(definicao)
                 logger.info("propriedade criada", extra={"propriedade": definicao["name"]})
+                existentes.add(definicao["name"])
         faltando = sorted(set(s.mapa_propriedades.values()) - existentes)
         if faltando:
             logger.warning("propriedades mapeadas inexistentes", extra={"propriedades": faltando})
@@ -172,7 +178,9 @@ class Worker:
             if fonte.aplicavel(dados):
                 campos = await self._consultar_fonte(evento, fonte, dados)
                 encontrados += [(fonte.nome, c) for c in campos]
-        return encontrados
+        # Porte e fit calculados do que as fontes trouxeram (sem chamada externa).
+        calculados = campos_calculados(self.settings.regras_fit, [c for _, c in encontrados])
+        return encontrados + [(FONTE_CALCULO, c) for c in calculados]
 
     async def _consultar_fonte(
         self, evento: EventoReservado, fonte: Fonte, dados: DadosLead

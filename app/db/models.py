@@ -191,6 +191,13 @@ class FunilNegocio(Base):
     # sem empresa, o primeiro contato).
     empresa_id: Mapped[str | None] = mapped_column(String(32))
     contato_id: Mapped[str | None] = mapped_column(String(32))
+    # Porte e fit do contato associado (calculados pelo enriquecimento).
+    faixa_porte: Mapped[str | None] = mapped_column(String(10))
+    fit_score: Mapped[Decimal | None] = mapped_column(Numeric(3, 2))
+    faixa_fit: Mapped[str | None] = mapped_column(String(10))
+    # Primeira faixa de fit vista para o negócio: base do feedback loop
+    # (seção 4.3), que compara o fit de entrada com o resultado.
+    faixa_fit_inicial: Mapped[str | None] = mapped_column(String(10))
     modificado_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sincronizado_em: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

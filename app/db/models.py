@@ -233,3 +233,32 @@ class FunilSincronizacao(Base):
     cursor_modificado_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ultima_execucao_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ultima_reconciliacao_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AlertaNegocio(Base):
+    """Alerta de negócio parado. Um por negócio, etapa e janela (sem reenvio)."""
+
+    __tablename__ = "alerta_negocio"
+    __table_args__ = (
+        UniqueConstraint(
+            "hubspot_deal_id", "etapa_id", "entrou_na_etapa_em", "ciclo",
+            name="uq_alerta_negocio_negocio_etapa_ciclo",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    hubspot_deal_id: Mapped[str] = mapped_column(
+        ForeignKey("funil_negocio.hubspot_deal_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    etapa_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    entrou_na_etapa_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Número da janela desde que o limite foi passado (0, 1, 2...): cada janela
+    # de ALERTAS_JANELA_DIAS gera no máximo um alerta.
+    ciclo: Mapped[int] = mapped_column(Integer, nullable=False)
+    dias_parado: Mapped[int] = mapped_column(Integer, nullable=False)
+    limite_dias: Mapped[int] = mapped_column(Integer, nullable=False)
+    faixa_fit: Mapped[str | None] = mapped_column(String(10))
+    hubspot_tarefa_id: Mapped[str | None] = mapped_column(String(32))
+    criado_em: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )

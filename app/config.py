@@ -9,6 +9,7 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.fontes.provedor_dominio import PRESETS
+from app.servicos.fit import FIT_REGRAS_EXEMPLO, FitRegras
 
 
 class Settings(BaseSettings):
@@ -45,7 +46,13 @@ class Settings(BaseSettings):
         "site": "website",
         "setor": "industry",
         "pais": "country",
+        # Calculados pelo serviço (app/servicos/fit.py); criados no HubSpot se faltarem.
+        "faixa_porte": "faixa_porte",
+        "fit_score": "fit_score",
+        "faixa_fit": "faixa_fit",
     }
+    # Perfil de cliente ideal (JSON). O padrão é só um exemplo: ajuste por empresa.
+    fit_regras: dict = Field(default_factory=lambda: dict(FIT_REGRAS_EXEMPLO))
     confianca_minima: Decimal = Field(default=Decimal("0.70"), ge=0, le=1)
 
     # Fonte paga por domínio (Fase 3). Parte de um preset (apollo ou
@@ -87,6 +94,9 @@ class Settings(BaseSettings):
     funil_intervalo_minutos: float = Field(default=15, gt=0)
     # Releitura completa (pega negócios apagados ou que mudaram de pipeline).
     funil_reconciliacao_horas: float = Field(default=24, gt=0)
+    # Copia a faixa de fit do contato para o negócio no HubSpot (filtro no quadro
+    # do pipeline). Exige o escopo crm.objects.deals.write.
+    funil_gravar_fit_no_negocio: bool = False
 
     max_tentativas: int = Field(default=5, ge=1)
     worker_intervalo_segundos: float = Field(default=5.0, gt=0)
@@ -102,6 +112,12 @@ class Settings(BaseSettings):
         # com o token de métricas vazio, o endpoint ficaria aberto.
         if not valor.get_secret_value().strip():
             raise ValueError("não pode ser vazio")
+        return valor
+
+    @field_validator("fit_regras")
+    @classmethod
+    def _validar_fit_regras(cls, valor: dict) -> dict:
+        FitRegras.model_validate(valor)
         return valor
 
     @field_validator("assinaturas_aceitas")
@@ -139,6 +155,10 @@ class Settings(BaseSettings):
         if "{dominio}" in partes.netloc:
             raise ValueError("PROVEDOR_DOMINIO_URL não pode ter {dominio} no host")
         return self
+
+    @property
+    def regras_fit(self) -> FitRegras:
+        return FitRegras.model_validate(self.fit_regras)
 
     @property
     def pipelines_funil(self) -> list[str]:

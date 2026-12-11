@@ -129,7 +129,11 @@ async def test_contato_com_cnpj_enriquecido_de_ponta_a_ponta(montar, sessao):
     assert contato["company"] == "OPEN KNOWLEDGE BRASIL"
     assert contato["city"] == "SAO PAULO" and contato["state"] == "SP"
     assert contato["zip"] == "01311902"
-    assert contato["origem_enriquecimento"] == "brasilapi"
+    assert contato["origem_enriquecimento"] == "brasilapi,calculo"
+    # DEMAIS sem número de funcionários = média; 0.5*0.8 + 0.3*0.4 + 0.2*1.0 (SP)
+    assert contato["faixa_porte"] == "media"
+    assert contato["fit_score"] == "0.72"
+    assert contato["faixa_fit"] == "alto"
     assert contato["data_enriquecimento"] == datetime.now(UTC).date().isoformat()
     assert len(hubspot.notas) == 1 and "company" in hubspot.notas[0][1]
     assert "OPEN KNOWLEDGE" not in hubspot.notas[0][1]  # nota sem valores
@@ -140,6 +144,7 @@ async def test_contato_com_cnpj_enriquecido_de_ponta_a_ponta(montar, sessao):
     assert campos["razao_social"].aplicado and campos["razao_social"].motivo == "campo_vazio"
     assert campos["razao_social"].confianca == Decimal("1.00")
     assert campos["nome_fantasia"].motivo == "sem_mapeamento" and not campos["nome_fantasia"].aplicado
+    assert campos["faixa_fit"].fonte == "calculo" and campos["faixa_fit"].aplicado
 
 
 async def test_idempotencia_processar_duas_vezes_nao_duplica(montar, sessao):
@@ -154,7 +159,7 @@ async def test_idempotencia_processar_duas_vezes_nao_duplica(montar, sessao):
     assert len(hubspot.notas) == 1
     assert len(hubspot.atualizacoes) == 1
     total = sessao.execute(text("SELECT count(*) FROM enriquecimento_campo")).scalar()
-    assert total == len(_campos(sessao, evento_id)) == 9
+    assert total == len(_campos(sessao, evento_id)) == 12  # 9 da BrasilAPI + 3 calculados
     campos = _campos(sessao, evento_id)
     assert campos["razao_social"].aplicado and campos["razao_social"].motivo == "ja_aplicado"
     assert _evento(sessao, evento_id).status == "concluido"
@@ -244,7 +249,7 @@ async def test_contato_sem_cnpj_conclui_sem_nota(montar, sessao, brasilapi):
 async def test_preparar_cria_so_propriedades_que_faltam(montar):
     hubspot = HubSpotFalso(propriedades=["email", "cnpj", "origem_enriquecimento"])
     await montar(hubspot).preparar()
-    assert hubspot.criadas == ["data_enriquecimento"]
+    assert hubspot.criadas == ["data_enriquecimento", "faixa_porte", "faixa_fit", "fit_score"]
 
 
 async def test_evento_reservado_nao_e_pego_por_outro_worker(montar, sessao, engine):

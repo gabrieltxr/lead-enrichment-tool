@@ -5,6 +5,7 @@ from app.servicos.funil import (
     Movimento,
     _data,
     etapas_dos_pipelines,
+    fit_do_contato,
     linha_negocio,
     movimentos_do_historico,
     tipo_etapa,
@@ -115,3 +116,22 @@ def test_linha_negocio_nao_guarda_nome_do_negocio():
     }
     linha = linha_negocio(resultado, [], [], [], AGORA)
     assert "ACME LTDA" not in {str(v) for v in linha.values()}
+
+
+def test_fit_do_contato_valida_valores():
+    nomes = {"faixa_porte": "faixa_porte", "fit_score": "fit_score", "faixa_fit": "icp"}
+    assert fit_do_contato({"faixa_porte": "Grande", "fit_score": "0.8", "icp": "ALTO"}, nomes) == {
+        "faixa_porte": "grande",
+        "fit_score": Decimal("0.80"),
+        "faixa_fit": "alto",
+    }
+    assert fit_do_contato({"faixa_porte": "x", "fit_score": "-1", "icp": None}, nomes) == {
+        "faixa_porte": None,
+        "fit_score": None,
+        "faixa_fit": None,
+    }
+    assert fit_do_contato({"faixa_fit": "alto"}, {}) == {
+        "faixa_porte": None,
+        "fit_score": None,
+        "faixa_fit": None,
+    }

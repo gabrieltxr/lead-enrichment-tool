@@ -1,6 +1,7 @@
 """Sincronização do funil contra um Postgres real e um HubSpot falso em memória."""
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import select
@@ -26,6 +27,12 @@ class HubSpotFalso:
         self.empresas: dict[str, list[tuple[str, set[int]]]] = {}
         self.buscas: list[list[dict]] = []
         self.tamanho_pagina = 200
+        self.contatos: dict[str, list[tuple[str, set[int]]]] = {}
+        self.props_contatos: dict[str, dict] = {}
+        self.props_negocio: set[str] = {"dealname", "dealstage"}
+        self.propriedades_criadas: list[dict] = []
+        self.atualizacoes: list[dict] = []
+        self.falhar_atualizacao = False
 
     def adicionar(
         self,
@@ -88,9 +95,29 @@ class HubSpotFalso:
         return [self.negocios[i] for i in ids if i in self.negocios]
 
     async def ler_associacoes(self, de, para, ids):
-        if para == "companies":
-            return {i: self.empresas[i] for i in ids if i in self.empresas}
-        return {}
+        origem = self.empresas if para == "companies" else self.contatos
+        return {i: origem[i] for i in ids if i in origem}
+
+    async def ler_contatos(self, ids, propriedades):
+        return {
+            i: {p: self.props_contatos[i].get(p) for p in propriedades}
+            for i in ids
+            if i in self.props_contatos
+        }
+
+    async def listar_propriedades_negocio(self):
+        return set(self.props_negocio)
+
+    async def criar_propriedade_negocio(self, definicao):
+        self.propriedades_criadas.append(definicao)
+        self.props_negocio.add(definicao["name"])
+
+    async def atualizar_negocios(self, propriedades_por_id):
+        if self.falhar_atualizacao:
+            raise RuntimeError("HubSpot fora")
+        self.atualizacoes.append(dict(propriedades_por_id))
+        for deal_id, props in propriedades_por_id.items():
+            self.negocios[deal_id]["properties"].update(props)
 
 
 AGORA = datetime.now(UTC).replace(microsecond=0)
@@ -280,3 +307,108 @@ async def test_busca_recomeca_antes_do_limite_de_10_mil(
     assert len(sessao.scalars(select(FunilNegocio)).all()) == 7
     # A reconciliação refez a consulta a partir do último ID visto.
     assert any(f["propertyName"] == "hs_object_id" for b in hubspot.buscas for f in b)
+
+
+def _com_contato(hubspot, deal_id, contato_id, **fit):
+    hubspot.contatos[deal_id] = [(contato_id, {3})]
+    hubspot.props_contatos[contato_id] = fit
+
+
+async def test_fit_e_porte_vem_do_contato_e_faixa_inicial_nao_muda(sincronizador, hubspot, sessao):
+    hubspot.adicionar("1", [("appointmentscheduled", AGORA)])
+    _com_contato(hubspot, "1", "301", faixa_porte="media", fit_score="0.72", faixa_fit="alto")
+    await sincronizador.sincronizar()
+
+    negocio = sessao.get(FunilNegocio, "1")
+    assert (
+        negocio.faixa_porte,
+        negocio.fit_score,
+        negocio.faixa_fit,
+        negocio.faixa_fit_inicial,
+    ) == ("media", Decimal("0.72"), "alto", "alto")
+
+    hubspot.props_contatos["301"].update(fit_score="0.30", faixa_fit="baixo")
+    _vencer_reconciliacao(sincronizador)
+    await sincronizador.sincronizar()
+    sessao.expire_all()
+    negocio = sessao.get(FunilNegocio, "1")
+    assert (negocio.faixa_fit, negocio.faixa_fit_inicial) == ("baixo", "alto")
+
+
+async def test_faixa_inicial_e_a_primeira_que_aparecer(sincronizador, hubspot, sessao):
+    hubspot.adicionar("1", [("appointmentscheduled", AGORA)])
+    await sincronizador.sincronizar()
+    assert sessao.get(FunilNegocio, "1").faixa_fit_inicial is None
+
+    _com_contato(hubspot, "1", "301", faixa_fit="medio")
+    _vencer_reconciliacao(sincronizador)
+    await sincronizador.sincronizar()
+    sessao.expire_all()
+    assert sessao.get(FunilNegocio, "1").faixa_fit_inicial == "medio"
+
+
+async def test_valor_invalido_no_contato_e_ignorado(sincronizador, hubspot, sessao):
+    hubspot.adicionar("1", [("appointmentscheduled", AGORA)])
+    _com_contato(hubspot, "1", "301", faixa_porte="enorme", fit_score="7", faixa_fit="")
+    await sincronizador.sincronizar()
+    negocio = sessao.get(FunilNegocio, "1")
+    assert (negocio.faixa_porte, negocio.fit_score, negocio.faixa_fit) == (None, None, None)
+
+
+@pytest.fixture
+def sincronizador_gravando(engine, sessao, hubspot):
+    settings = Settings(
+        _env_file=None,
+        database_url="postgresql://x",
+        funil_ativo=True,
+        funil_gravar_fit_no_negocio=True,
+    )
+    return SincronizadorFunil(sessionmaker(bind=engine, expire_on_commit=False), hubspot, settings)
+
+
+async def test_gravar_fit_no_negocio_cria_propriedade_e_grava(
+    sincronizador_gravando, hubspot, sessao
+):
+    hubspot.adicionar("1", [("appointmentscheduled", AGORA)])
+    _com_contato(hubspot, "1", "301", faixa_fit="alto")
+
+    await sincronizador_gravando.sincronizar()
+
+    assert [d["name"] for d in hubspot.propriedades_criadas] == ["faixa_fit"]
+    assert hubspot.propriedades_criadas[0]["groupName"] == "dealinformation"
+    assert hubspot.atualizacoes == [{"1": {"faixa_fit": "alto"}}]
+
+    # Já gravado: a próxima leitura não grava de novo.
+    _vencer_reconciliacao(sincronizador_gravando)
+    await sincronizador_gravando.sincronizar()
+    assert len(hubspot.atualizacoes) == 1
+
+
+async def test_gravar_fit_atualiza_o_que_o_servico_gravou_e_preserva_o_manual(
+    sincronizador_gravando, hubspot, sessao
+):
+    hubspot.adicionar("1", [("appointmentscheduled", AGORA)])
+    hubspot.adicionar("2", [("appointmentscheduled", AGORA)])
+    _com_contato(hubspot, "1", "301", faixa_fit="alto")
+    _com_contato(hubspot, "2", "302", faixa_fit="alto")
+    await sincronizador_gravando.sincronizar()
+
+    hubspot.negocios["2"]["properties"]["faixa_fit"] = "baixo"  # vendedor mudou à mão
+    hubspot.props_contatos["301"]["faixa_fit"] = "medio"
+    hubspot.props_contatos["302"]["faixa_fit"] = "medio"
+    _vencer_reconciliacao(sincronizador_gravando)
+    await sincronizador_gravando.sincronizar()
+
+    assert hubspot.atualizacoes[-1] == {"1": {"faixa_fit": "medio"}}
+    assert hubspot.negocios["2"]["properties"]["faixa_fit"] == "baixo"
+
+
+async def test_falha_ao_gravar_no_negocio_desfaz_a_copia(sincronizador_gravando, hubspot, sessao):
+    hubspot.adicionar("1", [("appointmentscheduled", AGORA)])
+    _com_contato(hubspot, "1", "301", faixa_fit="alto")
+    hubspot.falhar_atualizacao = True
+
+    with pytest.raises(RuntimeError):
+        await sincronizador_gravando.sincronizar()
+
+    assert sessao.get(FunilNegocio, "1") is None

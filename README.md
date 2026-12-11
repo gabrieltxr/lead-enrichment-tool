@@ -212,13 +212,28 @@ No funil, cada negócio recebe `faixa_porte`, `fit_score` e `faixa_fit` do conta
 
 O número de funcionários (`num_funcionarios`) continua só na auditoria e entra no cálculo da faixa de porte. A propriedade de contato `numemployees` do HubSpot é uma lista de faixas fixas, que não bate com essas faixas.
 
-### 4.2 Regras de alerta (proposta)
+### 4.2 Alertas de negócios parados (implementados)
 
-- Negócio parado além do limite da etapa dispara alerta.
-- O limite varia por segmento: negócio de fit alto e porte grande alerta antes; fit baixo entra só no relatório semanal.
-- Alerta sem reenvio: cada negócio gera um alerta por janela configurável, para não poluir o canal.
+`python -m app.servicos.alertas` (serviço `alertas` no compose) roda a cada `ALERTAS_INTERVALO_MINUTOS` sobre as tabelas do funil. Fica desligado até `ALERTAS_ATIVO=true` e depende da sincronização (`FUNIL_ATIVO=true`).
 
-**TODO:** validar com o time comercial.
+**Negócio parado** é o que está numa etapa aberta há mais dias que o limite, sem atividade registrada nos últimos `ALERTAS_ATIVIDADE_DIAS` (`notes_last_updated`) e sem atividade futura agendada (`notes_next_activity_date`).
+
+**Limite de cada etapa**, nesta ordem:
+1. `LIMITES_ETAPA`, se a etapa estiver lá;
+2. sugestão pelo histórico: percentil `ALERTAS_PERCENTIL` (75) do tempo que os negócios já passaram na etapa, se houver pelo menos `ALERTAS_MINIMO_AMOSTRAS` (10) passagens encerradas;
+3. `ALERTAS_LIMITE_PADRAO_DIAS` (14).
+
+Antes de ligar os alertas, veja a sugestão com `python -m app.servicos.alertas --sugerir-limites`. Ele lista cada etapa aberta com a sugestão e o limite em uso, e imprime uma linha `LIMITES_ETAPA=...` para ajustar e copiar para o `.env`.
+
+**Segmento:** o limite é multiplicado pelo fator da faixa de fit do negócio (`ALERTAS_FATORES_FIT`). No padrão, fit alto alerta na metade do limite, fit médio e negócio sem fit no limite, e fit baixo não gera tarefa: aparece só no relatório semanal do resumo de segunda-feira.
+
+**Canal:** cada alerta vira uma tarefa no HubSpot, associada ao negócio e atribuída ao dono, com prazo de `ALERTAS_PRAZO_TAREFA_DIAS` e prioridade alta para fit alto. O vendedor recebe a notificação do próprio HubSpot. O app precisa do escopo de criação de tarefas (no HubSpot, atividades como tarefas costumam exigir `crm.objects.contacts.write`; confirme na tela de escopos do app).
+
+**Sem reenvio:** `alerta_negocio` aceita um alerta por negócio, etapa e janela de `ALERTAS_JANELA_DIAS`. O registro e a tarefa ficam na mesma transação: se o HubSpot falhar, o alerta volta no próximo ciclo. Negócio que muda de etapa começa a contar de novo.
+
+**Resumo do gestor:** um e-mail por dia para `RESUMO_DESTINATARIOS`, a partir de `RESUMO_HORA` no fuso `RESUMO_FUSO`, por SMTP (`SMTP_*`). Traz os alertas novos desde o último resumo (etapa, dias, limite, faixa e link para o negócio, se `HUBSPOT_PORTAL_ID` estiver preenchido) e quantos negócios estão parados. Na segunda, inclui os parados de fit baixo.
+
+Nem a tarefa nem o e-mail levam nome do negócio ou dado de contato.
 
 ### 4.3 Feedback loop
 
@@ -252,6 +267,14 @@ Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`, `M
 | `FUNIL_INTERVALO_MINUTOS` | Intervalo da sincronização incremental | 15 |
 | `FUNIL_RECONCILIACAO_HORAS` | Intervalo da leitura completa | 24 |
 | `FUNIL_GRAVAR_FIT_NO_NEGOCIO` | Grava a faixa de fit no negócio do HubSpot | false |
+| `ALERTAS_ATIVO` | Liga os alertas de negócios parados | false |
+| `LIMITES_ETAPA` | Limite em dias por etapa (JSON, etapa_id → dias) | vazio (histórico ou padrão) |
+| `ALERTAS_LIMITE_PADRAO_DIAS` / `ALERTAS_PERCENTIL` / `ALERTAS_MINIMO_AMOSTRAS` | Limite sem histórico; percentil e mínimo de passagens da sugestão | 14 / 75 / 10 |
+| `ALERTAS_FATORES_FIT` | Multiplicador do limite por faixa de fit (`null` = sem tarefa) | alto 0.5, medio 1.0, baixo null, sem_fit 1.0 |
+| `ALERTAS_ATIVIDADE_DIAS` / `ALERTAS_JANELA_DIAS` / `ALERTAS_PRAZO_TAREFA_DIAS` | Atividade recente, janela sem reenvio e prazo da tarefa | 7 / 7 / 1 |
+| `HUBSPOT_PORTAL_ID` | ID da conta, para os links do e-mail | vazio |
+| `RESUMO_DESTINATARIOS` / `RESUMO_HORA` / `RESUMO_FUSO` | Resumo diário por e-mail | vazio / 8 / America/Sao_Paulo |
+| `SMTP_HOST` / `SMTP_PORTA` / `SMTP_USUARIO` / `SMTP_SENHA` / `SMTP_REMETENTE` / `SMTP_SEGURANCA` | Servidor de envio do resumo | vazio / 587 / vazio / vazio / vazio / starttls |
 
 ### 5.2 Métricas
 
@@ -271,7 +294,7 @@ Pré-requisitos: Docker com Compose, ou Python 3.12 e PostgreSQL 16.
 
 ```bash
 cp .env.example .env          # preencha HUBSPOT_WEBHOOK_SECRET, HUBSPOT_TOKEN e METRICAS_TOKEN
-docker compose up --build     # sobe db, migrações, API em :8080, worker, expurgo e funil
+docker compose up --build     # sobe db, migrações, API em :8080, worker, expurgo, funil e alertas
 curl localhost:8080/health
 ```
 
@@ -284,7 +307,7 @@ alembic upgrade head          # usa DATABASE_URL
 uvicorn app.main:app --reload --port 8080
 ```
 
-Worker em separado: `python -m app.servicos.worker`. Sincronização do funil: `python -m app.servicos.funil`.
+Worker em separado: `python -m app.servicos.worker`. Sincronização do funil: `python -m app.servicos.funil`. Alertas: `python -m app.servicos.alertas`.
 
 ### Testes
 
@@ -332,7 +355,8 @@ pip-audit -r requirements.lock   # opcional
 - `enriquecimento_campo` (auditoria): uma linha por campo e fonte, com confiança `NUMERIC(3,2)` entre 0 e 1, motivo e flag `aplicado`.
 - `enriquecimento_consulta`: resultado de cada fonte por evento. Necessária para a taxa de sucesso, porque a auditoria de campos não registra consultas vazias ou com falha.
 - `consumo_fonte`: contador mensal atômico da fonte paga.
-- `funil_etapa`, `funil_negocio`, `funil_movimento` e `funil_sincronizacao`: cópia mínima dos pipelines e negócios para o painel e os alertas (seção 4.0).
+- `funil_etapa`, `funil_negocio`, `funil_movimento` e `funil_sincronizacao`: cópia mínima dos pipelines e negócios para o painel e os alertas (seção 4.0). `funil_sincronizacao` também guarda a data do último resumo de alertas.
+- `alerta_negocio`: alertas criados, com o ID da tarefa no HubSpot. Apagados junto com o negócio.
 
 ### LGPD
 
@@ -344,6 +368,7 @@ pip-audit -r requirements.lock   # opcional
 - **Retenção:** eventos finalizados há mais de `RETENCAO_DIAS` são apagados em cascata. O serviço `expurgo` faz isso no compose. Em outro ambiente, agende `python -m scripts.expurgar` semanalmente.
 - **Pedido de eliminação de titular:** `python -m scripts.expurgar --contatos ID...`. Os dados já gravados no HubSpot seguem o processo do próprio HubSpot.
 - **Funil:** a cópia dos negócios guarda só IDs, etapas, datas e valores, sem nome do negócio nem dados de contato. Se a associação ou o contato for removido no HubSpot, o ID do contato some daqui na próxima leitura completa (até `FUNIL_RECONCILIACAO_HORAS`). Negócios fechados há mais de `RETENCAO_DIAS` são apagados.
+- **Alertas:** a tarefa no HubSpot e o resumo por e-mail levam só etapa, dias, limite, faixa de fit e link. O provedor de SMTP recebe esse conteúdo: se for um serviço externo, inclua-o na tabela de responsáveis abaixo.
 
 ### Responsáveis (preencher antes de produção)
 

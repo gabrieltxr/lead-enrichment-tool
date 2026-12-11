@@ -98,6 +98,44 @@ class Settings(BaseSettings):
     # do pipeline). Exige o escopo crm.objects.deals.write.
     funil_gravar_fit_no_negocio: bool = False
 
+    # Alertas de negócios parados (job app.servicos.alertas). Exige o escopo de
+    # criação de tarefas no app do HubSpot.
+    alertas_ativo: bool = False
+    alertas_intervalo_minutos: float = Field(default=60, gt=0)
+    # Limite em dias por etapa (etapa_id -> dias). Etapa fora daqui usa a
+    # sugestão pelo histórico (percentil abaixo) ou ALERTAS_LIMITE_PADRAO_DIAS.
+    # Veja a sugestão com: python -m app.servicos.alertas --sugerir-limites
+    limites_etapa: dict[str, int] = {}
+    alertas_limite_padrao_dias: int = Field(default=14, ge=1)
+    alertas_percentil: int = Field(default=75, ge=1, le=99)
+    # Mínimo de passagens já encerradas por uma etapa para sugerir pelo histórico.
+    alertas_minimo_amostras: int = Field(default=10, ge=1)
+    # Multiplicador do limite por faixa de fit. null = não alerta (só no resumo
+    # semanal). Negócio sem fit usa "sem_fit".
+    alertas_fatores_fit: dict[str, float | None] = {
+        "alto": 0.5, "medio": 1.0, "baixo": None, "sem_fit": 1.0,
+    }
+    # Atividade registrada nos últimos N dias tira o negócio da lista de parados.
+    alertas_atividade_dias: int = Field(default=7, ge=0)
+    # Um alerta por negócio e etapa a cada N dias.
+    alertas_janela_dias: int = Field(default=7, ge=1)
+    # Prazo da tarefa criada no HubSpot, em dias a partir do alerta.
+    alertas_prazo_tarefa_dias: int = Field(default=1, ge=0)
+    # ID da conta (portal) no HubSpot, só para montar links no e-mail.
+    hubspot_portal_id: str | None = None
+
+    # Resumo diário por e-mail para o gestor.
+    resumo_destinatarios: str = ""
+    resumo_hora: int = Field(default=8, ge=0, le=23)
+    resumo_fuso: str = "America/Sao_Paulo"
+    smtp_host: str | None = None
+    smtp_porta: int = Field(default=587, ge=1, le=65535)
+    smtp_usuario: str | None = None
+    smtp_senha: SecretStr | None = None
+    smtp_remetente: str | None = None
+    # starttls (porta 587), ssl (porta 465) ou nenhum (só para testes locais).
+    smtp_seguranca: Literal["starttls", "ssl", "nenhum"] = "starttls"
+
     max_tentativas: int = Field(default=5, ge=1)
     worker_intervalo_segundos: float = Field(default=5.0, gt=0)
     worker_tamanho_lote: int = Field(default=10, ge=1)
@@ -118,6 +156,33 @@ class Settings(BaseSettings):
     @classmethod
     def _validar_fit_regras(cls, valor: dict) -> dict:
         FitRegras.model_validate(valor)
+        return valor
+
+    @field_validator("alertas_fatores_fit")
+    @classmethod
+    def _validar_fatores(cls, valor: dict[str, float | None]) -> dict[str, float | None]:
+        if not set(valor) <= {"alto", "medio", "baixo", "sem_fit"}:
+            raise ValueError("ALERTAS_FATORES_FIT aceita alto, medio, baixo e sem_fit")
+        if any(v is not None and v <= 0 for v in valor.values()):
+            raise ValueError("fatores devem ser maiores que 0 (ou null para não alertar)")
+        return valor
+
+    @field_validator("limites_etapa")
+    @classmethod
+    def _validar_limites(cls, valor: dict[str, int]) -> dict[str, int]:
+        if any(v < 1 for v in valor.values()):
+            raise ValueError("LIMITES_ETAPA: cada limite deve ser de 1 dia ou mais")
+        return valor
+
+    @field_validator("resumo_fuso")
+    @classmethod
+    def _validar_fuso(cls, valor: str) -> str:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(valor)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"RESUMO_FUSO desconhecido: {valor}") from exc
         return valor
 
     @field_validator("assinaturas_aceitas")
@@ -154,6 +219,16 @@ class Settings(BaseSettings):
             raise ValueError("PROVEDOR_DOMINIO_URL deve usar https://")
         if "{dominio}" in partes.netloc:
             raise ValueError("PROVEDOR_DOMINIO_URL não pode ter {dominio} no host")
+        return self
+
+    @property
+    def destinatarios_resumo(self) -> list[str]:
+        return [e.strip() for e in self.resumo_destinatarios.split(",") if e.strip()]
+
+    @model_validator(mode="after")
+    def _validar_resumo(self) -> "Settings":
+        if self.destinatarios_resumo and not (self.smtp_host and self.smtp_remetente):
+            raise ValueError("RESUMO_DESTINATARIOS exige SMTP_HOST e SMTP_REMETENTE")
         return self
 
     @property

@@ -96,6 +96,23 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Alertas de negócios parados: tarefa no HubSpot e resumo diário por e-mail,
+  # a cada ALERTAS_INTERVALO_MINUTOS (60). Com ALERTAS_ATIVO=false, sai sem fazer nada.
+  alertas:
+    build:
+      context: .
+      target: base
+    env_file: .env
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATABASE_URL: postgresql+psycopg2://leads:${POSTGRES_PASSWORD:-leads}@db:5432/leads
+    command: ["python", "-m", "app.servicos.alertas"]
+    restart: on-failure
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
   tests:
     build:
       context: .

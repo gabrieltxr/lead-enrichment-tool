@@ -249,3 +249,33 @@ async def test_propriedades_e_atualizacao_de_negocios():
         {"id": "1", "properties": {"faixa_fit": "baixo"}},
         {"id": "2", "properties": {"faixa_fit": "alto"}},
     ]}
+
+
+async def test_criar_tarefa_associada_ao_negocio():
+    pedidos = []
+
+    def handler(request):
+        pedidos.append(request)
+        return httpx.Response(201, json={"id": "555"})
+
+    cliente, http = _cliente(handler)
+    async with http:
+        tarefa = await cliente.criar_tarefa_negocio(
+            "9001", "Assunto", "<p>Corpo</p>", datetime(2026, 12, 12, 12, tzinfo=UTC), "77", "HIGH"
+        )
+        await cliente.criar_tarefa_negocio("9002", "A", "B", datetime(2026, 12, 12, tzinfo=UTC), None)
+    assert tarefa == "555"
+    assert pedidos[0].url.path == "/crm/v3/objects/tasks"
+    corpo = json.loads(pedidos[0].content)
+    assert corpo == {
+        "properties": {
+            "hs_timestamp": "2026-12-12T12:00:00.000Z", "hs_task_subject": "Assunto",
+            "hs_task_body": "<p>Corpo</p>", "hs_task_status": "NOT_STARTED",
+            "hs_task_priority": "HIGH", "hs_task_type": "TODO", "hubspot_owner_id": "77",
+        },
+        "associations": [{
+            "to": {"id": "9001"},
+            "types": [{"associationCategory": "HUBSPOT_DEFINED", "associationTypeId": 216}],
+        }],
+    }
+    assert "hubspot_owner_id" not in json.loads(pedidos[1].content)["properties"]

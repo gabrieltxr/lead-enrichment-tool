@@ -3,7 +3,8 @@
 Só escreve o que o projeto permite: propriedades de enriquecimento do contato
 (e da empresa, se usado), as propriedades customizadas de controle e notas.
 Negócios e pipelines são lidos pela sincronização do funil; no negócio, só a
-faixa de fit é gravada, e só com FUNIL_GRAVAR_FIT_NO_NEGOCIO=true.
+faixa de fit é gravada, e só com FUNIL_GRAVAR_FIT_NO_NEGOCIO=true. Os alertas
+criam tarefas associadas ao negócio.
 """
 
 from datetime import UTC, datetime
@@ -17,6 +18,8 @@ URL_PADRAO = "https://api.hubapi.com"
 ASSOCIACAO_NOTA_CONTATO = 202
 # Tipo de associação negócio -> empresa principal (HUBSPOT_DEFINED).
 ASSOCIACAO_NEGOCIO_EMPRESA_PRINCIPAL = 5
+# Tipo de associação tarefa -> negócio (HUBSPOT_DEFINED).
+ASSOCIACAO_TAREFA_NEGOCIO = 216
 # Leitura em lote com histórico: a API reduz o máximo por requisição.
 MAX_LOTE_COM_HISTORICO = 50
 
@@ -200,3 +203,36 @@ class ClienteHubSpot:
                 json={"inputs": [{"id": id_, "properties": props}
                                  for id_, props in itens[i:i + 100]]},
             )
+
+    async def criar_tarefa_negocio(
+        self,
+        deal_id: str,
+        assunto: str,
+        corpo: str,
+        prazo: datetime,
+        dono_id: str | None,
+        prioridade: str = "MEDIUM",
+    ) -> str:
+        """Cria uma tarefa (a fazer) associada ao negócio. Devolve o ID da tarefa."""
+        propriedades = {
+            "hs_timestamp": prazo.astimezone(UTC).isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z"),
+            "hs_task_subject": assunto,
+            "hs_task_body": corpo,
+            "hs_task_status": "NOT_STARTED",
+            "hs_task_priority": prioridade,
+            "hs_task_type": "TODO",
+        }
+        if dono_id:
+            propriedades["hubspot_owner_id"] = dono_id
+        resposta = await self._requisitar("POST", "/crm/v3/objects/tasks", json={
+            "properties": propriedades,
+            "associations": [{
+                "to": {"id": deal_id},
+                "types": [{
+                    "associationCategory": "HUBSPOT_DEFINED",
+                    "associationTypeId": ASSOCIACAO_TAREFA_NEGOCIO,
+                }],
+            }],
+        })
+        return str(resposta.json()["id"])

@@ -79,6 +79,23 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  # Funil de vendas: copia pipelines e negócios do HubSpot para o Postgres a
+  # cada FUNIL_INTERVALO_MINUTOS (15). Com FUNIL_ATIVO=false, sai sem fazer nada.
+  funil:
+    build:
+      context: .
+      target: base
+    env_file: .env
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DATABASE_URL: postgresql+psycopg2://leads:${POSTGRES_PASSWORD:-leads}@db:5432/leads
+    command: ["python", "-m", "app.servicos.funil"]
+    restart: on-failure
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
   tests:
     build:
       context: .

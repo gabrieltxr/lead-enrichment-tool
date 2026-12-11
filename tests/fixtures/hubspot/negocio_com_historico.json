@@ -1,0 +1,30 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "id": "9001",
+      "properties": {
+        "pipeline": "default",
+        "dealstage": "qualifiedtobuy",
+        "hubspot_owner_id": "77",
+        "amount": "15000.50",
+        "deal_currency_code": "BRL",
+        "createdate": "2026-11-01T12:00:00.000Z",
+        "closedate": null,
+        "notes_last_updated": "2026-11-20T15:30:00.000Z",
+        "notes_next_activity_date": "",
+        "hs_lastmodifieddate": "2026-11-20T15:31:02.123Z",
+        "hs_object_id": "9001"
+      },
+      "propertiesWithHistory": {
+        "dealstage": [
+          {"value": "qualifiedtobuy", "timestamp": "2026-11-10T09:00:00.000Z", "sourceType": "CRM_UI", "updatedByUserId": 12},
+          {"value": "appointmentscheduled", "timestamp": "2026-11-01T12:00:00.000Z", "sourceType": "CRM_UI", "updatedByUserId": 12}
+        ]
+      },
+      "createdAt": "2026-11-01T12:00:00.000Z",
+      "updatedAt": "2026-11-20T15:31:02.123Z",
+      "archived": false
+    }
+  ]
+}

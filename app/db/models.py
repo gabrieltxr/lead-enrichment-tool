@@ -134,3 +134,95 @@ class ConsumoFonte(Base):
     atualizado_em: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+# ---- Funil de vendas (cópia mínima dos negócios do HubSpot) -----------------
+# Só IDs, etapas, datas e valores. Nada de nome do negócio nem dado de contato
+# (decisão de 2026-12-11; ver seção 4 do README).
+
+TIPOS_ETAPA = ("aberta", "ganha", "perdida")
+
+
+class FunilEtapa(Base):
+    """Etapas dos pipelines de negócios, lidas da API de pipelines."""
+
+    __tablename__ = "funil_etapa"
+    __table_args__ = (
+        CheckConstraint("tipo IN ('aberta', 'ganha', 'perdida')", name="ck_funil_etapa_tipo"),
+    )
+
+    pipeline_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    etapa_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    pipeline_nome: Mapped[str] = mapped_column(String(200), nullable=False)
+    etapa_nome: Mapped[str] = mapped_column(String(200), nullable=False)
+    ordem: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Probabilidade de fechamento configurada na etapa (0 a 1).
+    probabilidade: Mapped[Decimal | None] = mapped_column(Numeric(3, 2))
+    tipo: Mapped[str] = mapped_column(String(10), nullable=False)
+    # Etapa que não vem mais na API (removida do pipeline).
+    arquivada: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
+    atualizado_em: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class FunilNegocio(Base):
+    """Estado atual de cada negócio do HubSpot."""
+
+    __tablename__ = "funil_negocio"
+    __table_args__ = (
+        Index("ix_funil_negocio_pipeline_etapa", "pipeline_id", "etapa_id"),
+    )
+
+    hubspot_deal_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    pipeline_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    etapa_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Calculada a partir do histórico de dealstage: no Starter as propriedades
+    # "Data de entrada na etapa" não existem.
+    entrou_na_etapa_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dono_id: Mapped[str | None] = mapped_column(String(32))
+    valor: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    moeda: Mapped[str | None] = mapped_column(String(3))
+    criado_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    fechado_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ultima_atividade_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    proxima_atividade_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Associações usadas para segmentar por fit e porte (empresa principal ou,
+    # sem empresa, o primeiro contato).
+    empresa_id: Mapped[str | None] = mapped_column(String(32))
+    contato_id: Mapped[str | None] = mapped_column(String(32))
+    modificado_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sincronizado_em: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class FunilMovimento(Base):
+    """Cada entrada de um negócio numa etapa, reconstruída do histórico."""
+
+    __tablename__ = "funil_movimento"
+    __table_args__ = (
+        UniqueConstraint(
+            "hubspot_deal_id", "etapa_id", "entrou_em", name="uq_funil_movimento_negocio_etapa_data"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    hubspot_deal_id: Mapped[str] = mapped_column(
+        ForeignKey("funil_negocio.hubspot_deal_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    etapa_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    entrou_em: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Quando saiu (entrada seguinte); vazio = etapa atual.
+    saiu_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class FunilSincronizacao(Base):
+    """Estado da sincronização: cursor incremental e última reconciliação."""
+
+    __tablename__ = "funil_sincronizacao"
+
+    nome: Mapped[str] = mapped_column(String(50), primary_key=True)
+    cursor_modificado_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ultima_execucao_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ultima_reconciliacao_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

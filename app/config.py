@@ -78,6 +78,16 @@ class Settings(BaseSettings):
     retencao_dias: int = Field(default=180, ge=1)
     expurgo_intervalo_horas: float = Field(default=168, gt=0)
 
+    # Funil de vendas (seção 4 do README): cópia mínima dos negócios no Postgres.
+    # Exige os escopos crm.objects.deals.read, crm.objects.companies.read e
+    # crm.objects.contacts.read no app do HubSpot.
+    funil_ativo: bool = False
+    # IDs de pipelines a sincronizar, separados por vírgula. Vazio = todos.
+    funil_pipelines: str = ""
+    funil_intervalo_minutos: float = Field(default=15, gt=0)
+    # Releitura completa (pega negócios apagados ou que mudaram de pipeline).
+    funil_reconciliacao_horas: float = Field(default=24, gt=0)
+
     max_tentativas: int = Field(default=5, ge=1)
     worker_intervalo_segundos: float = Field(default=5.0, gt=0)
     worker_tamanho_lote: int = Field(default=10, ge=1)
@@ -129,6 +139,11 @@ class Settings(BaseSettings):
         if "{dominio}" in partes.netloc:
             raise ValueError("PROVEDOR_DOMINIO_URL não pode ter {dominio} no host")
         return self
+
+    @property
+    def pipelines_funil(self) -> list[str]:
+        # IDs de pipeline do HubSpot são minúsculos, e a busca exige minúsculas em IN.
+        return sorted({p.strip().lower() for p in self.funil_pipelines.split(",") if p.strip()})
 
     @property
     def versoes_assinatura(self) -> frozenset[str]:

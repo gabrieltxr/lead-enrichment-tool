@@ -99,3 +99,110 @@ async def test_429_e_repetido():
     cliente, http = _cliente(lambda r: respostas.pop(0))
     async with http:
         assert await cliente.ler_contato("1", ["email"]) == {"email": None}
+
+
+async def test_listar_pipelines_negocios():
+    def handler(request):
+        assert request.url.path == "/crm/v3/pipelines/deals"
+        return httpx.Response(200, json=fixture_json("hubspot/pipelines_negocios.json"))
+
+    cliente, http = _cliente(handler)
+    async with http:
+        pipelines = await cliente.listar_pipelines_negocios()
+    assert [p["id"] for p in pipelines] == ["default", "75e28846-ad0d-4be2-a027-5e1da6590b98"]
+
+
+async def test_buscar_negocios_monta_filtros_ordem_e_cursor():
+    pedidos = []
+
+    def handler(request):
+        pedidos.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "total": 2, "results": [{"id": "1"}], "paging": {"next": {"after": "200"}},
+        })
+
+    cliente, http = _cliente(handler)
+    filtros = [{"propertyName": "hs_lastmodifieddate", "operator": "GTE", "value": "1"}]
+    async with http:
+        resultados, depois = await cliente.buscar_negocios(
+            filtros, "hs_lastmodifieddate", ["hs_lastmodifieddate"], depois="200"
+        )
+    assert resultados == [{"id": "1"}]
+    assert depois == "200"
+    assert pedidos[0] == {
+        "filterGroups": [{"filters": filtros}],
+        "sorts": [{"propertyName": "hs_lastmodifieddate", "direction": "ASCENDING"}],
+        "properties": ["hs_lastmodifieddate"],
+        "limit": 200,
+        "after": "200",
+    }
+
+
+async def test_buscar_negocios_sem_filtro_e_ultima_pagina():
+    def handler(request):
+        assert json.loads(request.content)["filterGroups"] == []
+        return httpx.Response(200, json={"total": 0, "results": []})
+
+    cliente, http = _cliente(handler)
+    async with http:
+        assert await cliente.buscar_negocios([], "hs_object_id", []) == ([], None)
+
+
+async def test_buscar_negocios_respeita_limite_da_busca():
+    esperas = []
+
+    class Limitador:
+        async def aguardar(self):
+            esperas.append("busca")
+
+    def handler(request):
+        return httpx.Response(200, json={"results": []})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cliente = ClienteHubSpot(
+        http, "t", limitador=LimitadorTaxa(1000, 1.0), limitador_busca=Limitador()
+    )
+    async with http:
+        await cliente.buscar_negocios([], "hs_object_id", [])
+        await cliente.listar_pipelines_negocios()
+    assert esperas == ["busca"]
+
+
+async def test_ler_negocios_em_lotes_de_50_com_historico():
+    pedidos = []
+
+    def handler(request):
+        corpo = json.loads(request.content)
+        pedidos.append(corpo)
+        return httpx.Response(200, json={"results": [{"id": i["id"]} for i in corpo["inputs"]]})
+
+    cliente, http = _cliente(handler)
+    ids = [str(i) for i in range(120)]
+    async with http:
+        resultados = await cliente.ler_negocios(ids, ["dealstage"], ["dealstage"])
+    assert [len(p["inputs"]) for p in pedidos] == [50, 50, 20]
+    assert pedidos[0]["propertiesWithHistory"] == ["dealstage"]
+    assert [r["id"] for r in resultados] == ids
+
+
+async def test_ler_associacoes_v4():
+    def handler(request):
+        assert request.url.path == "/crm/v4/associations/deals/companies/batch/read"
+        return httpx.Response(200, json=fixture_json("hubspot/associacoes_negocio_empresa.json"))
+
+    cliente, http = _cliente(handler)
+    async with http:
+        mapa = await cliente.ler_associacoes("deals", "companies", ["9001"])
+    assert mapa == {"9001": [("501", {341}), ("502", {5, 341})]}
+
+
+async def test_ler_associacoes_aceita_207_de_negocio_sem_associacao():
+    def handler(request):
+        return httpx.Response(207, json={
+            "status": "COMPLETE", "results": [],
+            "numErrors": 1, "errors": [{"status": "error", "category": "OBJECT_NOT_FOUND"}],
+        })
+
+    cliente, http = _cliente(handler)
+    async with http:
+        assert await cliente.ler_associacoes("deals", "contacts", ["1"]) == {}

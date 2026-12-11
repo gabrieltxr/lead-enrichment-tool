@@ -1,0 +1,25 @@
+{
+  "results": [
+    {
+      "id": "default",
+      "label": "Pipeline de vendas",
+      "displayOrder": 0,
+      "archived": false,
+      "stages": [
+        {"id": "appointmentscheduled", "label": "Reunião agendada", "displayOrder": 0, "archived": false, "metadata": {"isClosed": "false", "probability": "0.2"}},
+        {"id": "qualifiedtobuy", "label": "Qualificado", "displayOrder": 1, "archived": false, "metadata": {"isClosed": "false", "probability": "0.4"}},
+        {"id": "closedwon", "label": "Ganho", "displayOrder": 2, "archived": false, "metadata": {"isClosed": "true", "probability": "1.0"}},
+        {"id": "closedlost", "label": "Perdido", "displayOrder": 3, "archived": false, "metadata": {"isClosed": "true", "probability": "0.0"}}
+      ]
+    },
+    {
+      "id": "75e28846-ad0d-4be2-a027-5e1da6590b98",
+      "label": "Renovações",
+      "displayOrder": 1,
+      "archived": false,
+      "stages": [
+        {"id": "1043881", "label": "Em negociação", "displayOrder": 0, "archived": false, "metadata": {"isClosed": "false", "probability": "0.5"}}
+      ]
+    }
+  ]
+}

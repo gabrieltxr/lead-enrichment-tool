@@ -1,0 +1,14 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "from": {"id": "9001"},
+      "to": [
+        {"toObjectId": 501, "associationTypes": [{"category": "HUBSPOT_DEFINED", "typeId": 341, "label": null}]},
+        {"toObjectId": 502, "associationTypes": [{"category": "HUBSPOT_DEFINED", "typeId": 5, "label": "Primary"}, {"category": "HUBSPOT_DEFINED", "typeId": 341, "label": null}]}
+      ]
+    }
+  ],
+  "startedAt": "2026-12-11T00:00:00.000Z",
+  "completedAt": "2026-12-11T00:00:00.100Z"
+}

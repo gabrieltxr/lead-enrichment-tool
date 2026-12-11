@@ -8,6 +8,12 @@ documentado de cada API.
   substituídos por valores fictícios.
 - `hubspot/*.json`: formato das respostas da API CRM v3 (contato, nota e
   lista de propriedades), com dados fictícios.
+- `hubspot/pipelines_negocios.json`, `negocio_com_historico.json` e
+  `associacoes_negocio_empresa.json`: formato documentado de
+  `GET /crm/v3/pipelines/deals`, `POST /crm/v3/objects/deals/batch/read` (com
+  `propertiesWithHistory`) e `POST /crm/v4/associations/deals/companies/batch/read`,
+  com dados fictícios. Montadas a partir da documentação; regrave com uma
+  conta de teste quando houver uma.
 
 Para regravar a fixture da BrasilAPI com a resposta real:
 

@@ -168,6 +168,21 @@ A tabela `consumo_fonte` guarda um contador por fonte e mês (UTC). Antes de cad
 - Canal do alerta: Teams, WhatsApp, e-mail ou Slack?
 - Ferramenta de automação do alerta: Power Automate, n8n ou o próprio worker?
 
+### 4.0 Sincronização dos negócios (implementada)
+
+`python -m app.servicos.funil` (serviço `funil` no compose) copia pipelines e negócios do HubSpot para o Postgres a cada `FUNIL_INTERVALO_MINUTOS`. O painel e os alertas leem só essas tabelas. Fica desligado até `FUNIL_ATIVO=true`.
+
+- **Etapas:** lidas de `GET /crm/v3/pipelines/deals`. Etapa que some do pipeline fica marcada como arquivada. O tipo (aberta, ganha, perdida) vem de `isClosed` e da probabilidade.
+- **Negócios:** busca incremental por `hs_lastmodifieddate` a partir do último valor visto, com 5 minutos de folga por causa do atraso de indexação da busca. A cada `FUNIL_RECONCILIACAO_HORAS`, uma leitura completa apaga daqui os negócios removidos no HubSpot ou que saíram de `FUNIL_PIPELINES`.
+- **Tempo na etapa:** o Starter não tem as propriedades "Data de entrada na etapa". A data vem do histórico de `dealstage` (`propertiesWithHistory`), disponível em todos os planos, e cada entrada em etapa vira uma linha em `funil_movimento`.
+- **Associações:** empresa principal (tipo 5) e, para quando não houver empresa, o contato de menor ID. Servem para segmentar por fit e porte.
+- **Mínimo de dados:** só IDs, etapa, datas, valor, moeda e ID do dono. O nome do negócio e os dados de contato não são copiados. O painel mostra o ID com link para o HubSpot.
+- **Retenção:** negócio ganho ou perdido com data de fechamento anterior a `RETENCAO_DIAS` é apagado e não volta a ser copiado.
+- **Limites da API:** a busca respeita 5 requisições por segundo por conta, refaz a consulta antes do teto de 10.000 resultados e lê o histórico em lotes de 50.
+- **Escopos do app no HubSpot:** `crm.objects.deals.read`, `crm.objects.companies.read` e `crm.objects.contacts.read`.
+
+Rodar um ciclo à mão: `python -m app.servicos.funil --uma-vez`.
+
 ### 4.1 Campos enriquecidos usados pelo painel
 
 Propriedades que o enriquecimento grava (ver `MAPA_PROPRIEDADES`): `origem_enriquecimento`, `data_enriquecimento`, e as que forem mapeadas Com o mapa padrão: `company`, `industry`, `city`, `state`, `zip`, `address`, `website` e `country`.
@@ -210,6 +225,10 @@ Ver `.env.example`. Obrigatórias: `HUBSPOT_TOKEN`, `HUBSPOT_WEBHOOK_SECRET`, `M
 | `LIMITE_CONSUMO_MENSAL_PROVEDOR` | Créditos por mês que se aceita gastar | ver `.env.example` |
 | `RETENCAO_DIAS` | Dias até apagar eventos finalizados | 180 |
 | `EXPURGO_INTERVALO_HORAS` | Intervalo do expurgo automático | 168 |
+| `FUNIL_ATIVO` | Liga a sincronização do funil | false |
+| `FUNIL_PIPELINES` | IDs dos pipelines sincronizados, separados por vírgula | vazio (todos) |
+| `FUNIL_INTERVALO_MINUTOS` | Intervalo da sincronização incremental | 15 |
+| `FUNIL_RECONCILIACAO_HORAS` | Intervalo da leitura completa | 24 |
 
 ### 5.2 Métricas
 
@@ -229,7 +248,7 @@ Pré-requisitos: Docker com Compose, ou Python 3.12 e PostgreSQL 16.
 
 ```bash
 cp .env.example .env          # preencha HUBSPOT_WEBHOOK_SECRET, HUBSPOT_TOKEN e METRICAS_TOKEN
-docker compose up --build     # sobe db, migrações, API em :8080, worker e expurgo
+docker compose up --build     # sobe db, migrações, API em :8080, worker, expurgo e funil
 curl localhost:8080/health
 ```
 
@@ -242,7 +261,7 @@ alembic upgrade head          # usa DATABASE_URL
 uvicorn app.main:app --reload --port 8080
 ```
 
-Worker em separado: `python -m app.servicos.worker`.
+Worker em separado: `python -m app.servicos.worker`. Sincronização do funil: `python -m app.servicos.funil`.
 
 ### Testes
 
@@ -290,6 +309,7 @@ pip-audit -r requirements.lock   # opcional
 - `enriquecimento_campo` (auditoria): uma linha por campo e fonte, com confiança `NUMERIC(3,2)` entre 0 e 1, motivo e flag `aplicado`.
 - `enriquecimento_consulta`: resultado de cada fonte por evento. Necessária para a taxa de sucesso, porque a auditoria de campos não registra consultas vazias ou com falha.
 - `consumo_fonte`: contador mensal atômico da fonte paga.
+- `funil_etapa`, `funil_negocio`, `funil_movimento` e `funil_sincronizacao`: cópia mínima dos pipelines e negócios para o painel e os alertas (seção 4.0).
 
 ### LGPD
 
@@ -300,6 +320,7 @@ pip-audit -r requirements.lock   # opcional
 - Razão social de MEI costuma conter nome ou CPF do titular, ou seja, é dado pessoal.
 - **Retenção:** eventos finalizados há mais de `RETENCAO_DIAS` são apagados em cascata. O serviço `expurgo` faz isso no compose. Em outro ambiente, agende `python -m scripts.expurgar` semanalmente.
 - **Pedido de eliminação de titular:** `python -m scripts.expurgar --contatos ID...`. Os dados já gravados no HubSpot seguem o processo do próprio HubSpot.
+- **Funil:** a cópia dos negócios guarda só IDs, etapas, datas e valores, sem nome do negócio nem dados de contato. Se a associação ou o contato for removido no HubSpot, o ID do contato some daqui na próxima leitura completa (até `FUNIL_RECONCILIACAO_HORAS`). Negócios fechados há mais de `RETENCAO_DIAS` são apagados.
 
 ### Responsáveis (preencher antes de produção)
 

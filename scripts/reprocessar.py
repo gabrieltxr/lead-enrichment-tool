@@ -7,20 +7,32 @@ Uso:
 
 O evento volta a `pendente` com `tentativas` zerado. A auditoria e a nota já
 criada são mantidas, então o reprocessamento não duplica nada.
+
+Só o evento mais recente de cada contato volta, e só se o contato não tiver
+outro evento aberto: um evento mais novo (reenriquecimento) já substitui o
+antigo, e o banco aceita um evento aberto por contato.
 """
 
 import argparse
 import sys
 from collections.abc import Sequence
 
-from sqlalchemy import func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy.orm import Session, aliased
 
 from app.db.models import EnriquecimentoEvento
 
 
 def reprocessar(sessao: Session, ids: Sequence[int] | None, dry_run: bool = False) -> list[int]:
-    filtro = [EnriquecimentoEvento.status == "erro"]
+    outro = aliased(EnriquecimentoEvento)
+    filtro = [
+        EnriquecimentoEvento.status == "erro",
+        ~exists().where(
+            outro.hubspot_contact_id == EnriquecimentoEvento.hubspot_contact_id,
+            or_(outro.id > EnriquecimentoEvento.id,
+                outro.status.in_(("pendente", "processando"))),
+        ),
+    ]
     if ids is not None:
         filtro.append(EnriquecimentoEvento.id.in_(ids))
     if dry_run:

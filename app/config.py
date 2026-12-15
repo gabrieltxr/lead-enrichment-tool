@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     # Perfil de cliente ideal (JSON). O padrão é só um exemplo: ajuste por empresa.
     fit_regras: dict = Field(default_factory=lambda: dict(FIT_REGRAS_EXEMPLO))
     confianca_minima: Decimal = Field(default=Decimal("0.70"), ge=0, le=1)
+    # Reenriquece quando PROPRIEDADE_CNPJ ou PROPRIEDADE_EMAIL mudam no contato.
+    # Exige assinar contact.propertyChange dessas duas propriedades no app.
+    reenriquecimento_ativo: bool = False
 
     # Fonte paga por domínio (Fase 3). Parte de um preset (apollo ou
     # personalizado); qualquer PROVEDOR_DOMINIO_* definido sobrescreve o preset.

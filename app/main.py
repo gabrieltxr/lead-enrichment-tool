@@ -16,14 +16,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.db.models import EnriquecimentoEvento
 from app.db.session import get_session
 from app.hubspot.assinatura import requisicao_autentica
-from app.hubspot.schemas import TIPO_CONTATO_CRIADO, EventoWebhook, LoteWebhook
+from app.hubspot.schemas import LoteWebhook
+from app.servicos.ingestao import enfileirar
 from app.servicos.metricas import calcular_metricas
 from app.utils.logging import configurar_logging
 
@@ -57,22 +56,6 @@ def _uri_assinada(request: Request, settings: Settings) -> str:
         return str(request.url)
     query = request.url.query
     return settings.webhook_url_publica + (f"?{query}" if query else "")
-
-
-def _gravar_eventos(sessao: Session, eventos: list[EventoWebhook]) -> int:
-    """Grava eventos pendentes; reenvios do mesmo contato são ignorados."""
-    if not eventos:
-        return 0
-    linhas = [{"hubspot_contact_id": str(e.object_id)} for e in eventos]
-    stmt = (
-        insert(EnriquecimentoEvento)
-        .values(linhas)
-        .on_conflict_do_nothing(index_elements=["hubspot_contact_id"])
-        .returning(EnriquecimentoEvento.id)
-    )
-    novos = len(sessao.execute(stmt).all())
-    sessao.commit()
-    return novos
 
 
 async def _ler_corpo_limitado(request: Request, limite: int = TAMANHO_MAXIMO_CORPO) -> bytes:
@@ -109,15 +92,16 @@ async def receber_webhook(request: Request, sessao: SessaoDep, settings: Setting
     except ValidationError as exc:
         raise RequestValidationError(exc.errors(include_input=False)) from exc
 
-    criacoes = [e for e in lote.root if e.subscription_type == TIPO_CONTATO_CRIADO]
-    novos = await run_in_threadpool(_gravar_eventos, sessao, criacoes)
-    for evento in criacoes:
-        logger.info("evento recebido", extra={"hubspot_contact_id": str(evento.object_id)})
+    resultado = await run_in_threadpool(enfileirar, sessao, lote.root, settings)
+    logger.info("lote recebido", extra={
+        "recebidos": len(lote.root), "gravados": resultado.gravados,
+        "duplicados": resultado.duplicados, "ignorados": resultado.ignorados,
+    })
     return {
         "recebidos": len(lote.root),
-        "gravados": novos,
-        "duplicados": len(criacoes) - novos,
-        "ignorados": len(lote.root) - len(criacoes),
+        "gravados": resultado.gravados,
+        "duplicados": resultado.duplicados,
+        "ignorados": resultado.ignorados,
     }
 
 

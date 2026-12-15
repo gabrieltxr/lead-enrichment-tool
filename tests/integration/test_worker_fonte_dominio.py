@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from app.config import Settings
-from app.db.models import EnriquecimentoConsulta
+from app.db.models import EnriquecimentoCampo, EnriquecimentoConsulta, EnriquecimentoEvento
 from app.fontes.brasilapi import FonteBrasilAPI
 from app.fontes.provedor_dominio import FonteProvedorDominio
 from app.servicos.consumo import consumo_do_mes, reservar
@@ -41,12 +41,15 @@ class ProvedorFalso:
     def __init__(self):
         self.status = 200
         self.chamadas = 0
+        self.resposta = None
 
     def __call__(self, request):
         self.chamadas += 1
         if self.status != 200:
             return httpx.Response(self.status)
-        return httpx.Response(200, json=fixture_json("provedor_dominio/empresa_por_dominio.json"))
+        return httpx.Response(
+            200, json=self.resposta or fixture_json("provedor_dominio/empresa_por_dominio.json")
+        )
 
 
 @pytest.fixture
@@ -241,3 +244,32 @@ def test_montar_fontes_respeita_a_flag():
     assert [f.nome for f in fontes] == ["brasilapi", "apollo"]
     assert fontes[0].limite_mensal is None and fontes[1].limite_mensal == 42
     assert fontes[1]._limitador.limite == 200 and fontes[1]._limitador.janela == 3600.0
+
+
+async def test_troca_de_email_nao_troca_dado_do_cnpj_pelo_do_dominio(montar, sessao, provedor):
+    hubspot = HubSpotFalso({"101": _contato()}, propriedades=["numberofemployees"])
+    worker = montar(hubspot)
+    _novo_evento(sessao)
+    await worker.executar_ciclo()
+    hubspot.contatos["101"]["numberofemployees"] = "120"
+
+    hubspot.contatos["101"]["email"] = "nova@outra-empresa.com.br"
+    ev = EnriquecimentoEvento(hubspot_contact_id="101", gatilho="email")
+    sessao.add(ev)
+    sessao.commit()
+    provedor.resposta = {"empresa": {"nome": "OUTRA EMPRESA", "setor": "Varejo",
+                                     "funcionarios": 300}}
+    await worker.executar_ciclo()
+
+    contato = hubspot.contatos["101"]
+    assert contato["company"] == "OPEN KNOWLEDGE BRASIL"  # CNPJ (1.00) mantido
+    assert contato["industry"] == "Varejo"  # gravado pelo serviço antes: trocado
+    assert contato["numberofemployees"] == "300"
+    linhas = sessao.scalars(
+        select(EnriquecimentoCampo).where(EnriquecimentoCampo.evento_id == ev.id)
+    ).all()
+    motivos = {(c.campo, c.fonte): (c.motivo, c.aplicado) for c in linhas}
+    assert motivos[("razao_social", "brasilapi")] == ("ja_aplicado", True)
+    assert motivos[("razao_social", "provedor_x")][1] is False
+    assert motivos[("setor", "provedor_x")] == ("chave_alterada", True)
+    assert provedor.chamadas == 2

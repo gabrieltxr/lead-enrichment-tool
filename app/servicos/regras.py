@@ -7,6 +7,10 @@ Um campo só é gravado no HubSpot se:
 
 Qualquer valor que não veio do serviço é tratado como manual e nunca é
 sobrescrito.
+
+No reenriquecimento (CNPJ ou e-mail mudou), um valor que o próprio serviço
+gravou é trocado pelo novo mesmo sem confiança maior: o anterior descrevia a
+empresa antiga. Valor manual continua preservado.
 """
 
 from dataclasses import dataclass
@@ -40,6 +44,7 @@ def decidir(
     valor_atual: str | None,
     anterior: GravacaoAnterior | None,
     confianca_minima: Decimal,
+    substituir_nosso: bool = False,
 ) -> Decisao:
     if propriedade is None:
         return Decisao(False, False, "sem_mapeamento")
@@ -53,6 +58,8 @@ def decidir(
         return Decisao(False, nosso, "ja_aplicado" if nosso else "valor_igual_existente")
     if not nosso:
         return Decisao(False, False, "campo_manual")
+    if substituir_nosso:
+        return Decisao(True, True, "chave_alterada")
     if novo.confianca > anterior.confianca:
         return Decisao(True, True, "confianca_maior")
     return Decisao(False, False, "confianca_nao_maior")

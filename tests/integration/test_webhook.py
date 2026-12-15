@@ -1,9 +1,12 @@
 import time
 
+import pytest
 from sqlalchemy import select
 
+from app.config import Settings, get_settings
 from app.db.models import EnriquecimentoEvento
 from app.hubspot.assinatura import calcular_assinatura
+from app.main import app
 from tests.helpers import URL_WEBHOOK, corpo_json, evento, headers_assinados
 
 
@@ -149,3 +152,80 @@ def test_corpo_grande_demais_retorna_413_sem_gravar(client, sessao):
 def test_documentacao_automatica_desligada(client):
     for caminho in ("/docs", "/redoc", "/openapi.json"):
         assert client.get(caminho).status_code == 404
+
+
+# ---- reenriquecimento ----------------------------------------------------------
+
+
+def _mudanca(contact_id, propriedade, valor, event_id=50):
+    return {**evento(contact_id, tipo="contact.propertyChange", event_id=event_id),
+            "propertyName": propriedade, "propertyValue": valor}
+
+
+@pytest.fixture
+def reenriquecer():
+    app.dependency_overrides[get_settings] = lambda: Settings(reenriquecimento_ativo=True)
+    yield
+    app.dependency_overrides.pop(get_settings, None)
+
+
+def _concluir(sessao, cnpj=None, dominio=None):
+    for ev in _eventos(sessao):
+        ev.status, ev.cnpj_consultado, ev.dominio_consultado = "concluido", cnpj, dominio
+    sessao.commit()
+
+
+def test_mudanca_de_cnpj_abre_evento_novo(client, sessao, reenriquecer):
+    _postar(client, [evento(101)])
+    _concluir(sessao, cnpj="19131243000197")
+
+    resp = _postar(client, [_mudanca(101, "cnpj", "11.222.333/0001-81")])
+
+    assert resp.json()["gravados"] == 1
+    eventos = sorted(_eventos(sessao), key=lambda e: e.id)
+    assert [e.gatilho for e in eventos] == ["criacao", "cnpj"]
+    assert eventos[1].status == "pendente"
+
+
+def test_mudanca_sem_efeito_ou_invalida_nao_abre_evento(client, sessao, reenriquecer):
+    _postar(client, [evento(101)])
+    _concluir(sessao, cnpj="19131243000197", dominio="exemplo.com.br")
+
+    resp = _postar(client, [
+        _mudanca(101, "cnpj", "19131243000197"),  # mesmo CNPJ, sem máscara
+        _mudanca(101, "email", "outra.pessoa@exemplo.com.br"),  # mesmo domínio
+        _mudanca(101, "cnpj", "123"),  # CNPJ inválido
+        _mudanca(101, "email", "fulano@gmail.com"),  # e-mail pessoal
+        _mudanca(101, "phone", "11999999999"),  # outra propriedade
+        evento(101, event_id=7),  # reenvio da criação
+    ])
+
+    assert resp.json() == {"recebidos": 6, "gravados": 0, "duplicados": 3, "ignorados": 3}
+    assert len(_eventos(sessao)) == 1
+
+
+def test_mudanca_com_evento_aberto_nao_duplica(client, sessao, reenriquecer):
+    _postar(client, [evento(101)])
+
+    resp = _postar(client, [_mudanca(101, "email", "a@nova-empresa.com")])
+
+    assert resp.json()["duplicados"] == 1
+    assert len(_eventos(sessao)) == 1
+
+
+def test_mudanca_em_contato_sem_evento_abre_evento(client, sessao, reenriquecer):
+    # Contato criado antes do serviço, ou que recebeu o CNPJ depois.
+    resp = _postar(client, [_mudanca(202, "email", "a@nova-empresa.com")])
+
+    assert resp.json()["gravados"] == 1
+    [ev] = _eventos(sessao)
+    assert (ev.hubspot_contact_id, ev.gatilho) == ("202", "email")
+
+
+def test_mudanca_de_email_para_dominio_novo_abre_evento(client, sessao, reenriquecer):
+    _postar(client, [evento(101)])
+    _concluir(sessao, dominio="exemplo.com.br")
+
+    resp = _postar(client, [_mudanca(101, "email", "a@nova-empresa.com")])
+
+    assert resp.json()["gravados"] == 1

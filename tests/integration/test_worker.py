@@ -301,3 +301,69 @@ def test_cli_reprocessar(sessao, engine, monkeypatch, capsys):
     assert main(["--ids", str(evento_id)]) == 0
     assert "voltaram para a fila" in capsys.readouterr().out
     assert _evento(sessao, evento_id).status == "pendente"
+
+
+# ---- reenriquecimento ---------------------------------------------------------
+
+OUTRO_CNPJ = "11.222.333/0001-81"
+
+
+def _evento_reenriquecimento(sessao, gatilho, contact_id="101"):
+    ev = EnriquecimentoEvento(hubspot_contact_id=contact_id, gatilho=gatilho)
+    sessao.add(ev)
+    sessao.commit()
+    return ev.id
+
+
+async def test_troca_de_cnpj_substitui_o_que_o_servico_gravou(montar, sessao):
+    hubspot = HubSpotFalso({"101": _contato()})
+    worker = montar(hubspot)
+    primeiro = _novo_evento(sessao)
+    await worker.executar_ciclo()
+    assert _evento(sessao, primeiro).cnpj_consultado == "19131243000197"
+
+    # Vendedor corrige o CNPJ e digita a cidade à mão.
+    hubspot.contatos["101"].update(cnpj=OUTRO_CNPJ, city="Londrina")
+    segundo = _evento_reenriquecimento(sessao, "cnpj")
+    await worker.executar_ciclo()
+
+    contato = hubspot.contatos["101"]
+    assert contato["company"] == "EMPRESA FICTICIA DE SOFTWARE LTDA"
+    assert contato["state"] == "PR" and contato["zip"] == "80010000"
+    assert contato["city"] == "Londrina"  # manual continua preservado
+    assert contato["faixa_porte"] == "pequena"
+    campos = _campos(sessao, segundo)
+    assert campos["razao_social"].motivo == "chave_alterada" and campos["razao_social"].aplicado
+    assert campos["municipio"].motivo == "campo_manual"
+    ev = _evento(sessao, segundo)
+    assert (ev.status, ev.cnpj_consultado) == ("concluido", "11222333000181")
+    assert len(hubspot.notas) == 2
+    assert "Reenriquecimento automático (CNPJ alterado)" in hubspot.notas[1][1]
+
+
+async def test_reenriquecimento_com_mesmo_cnpj_nao_regrava(montar, sessao):
+    hubspot = HubSpotFalso({"101": _contato()})
+    worker = montar(hubspot)
+    _novo_evento(sessao)
+    await worker.executar_ciclo()
+
+    segundo = _evento_reenriquecimento(sessao, "email")
+    await worker.executar_ciclo()
+
+    assert len(hubspot.atualizacoes) == 1  # nada mudou: nada gravado
+    assert _campos(sessao, segundo)["razao_social"].motivo == "ja_aplicado"
+
+
+def test_reprocessar_so_devolve_o_evento_mais_recente_do_contato(sessao):
+    antigo = _novo_evento(sessao, "1")
+    sessao.execute(update(EnriquecimentoEvento).values(status="erro"))
+    sessao.commit()
+    aberto = _evento_reenriquecimento(sessao, "cnpj", "1")
+
+    assert reprocessar(sessao, None) == []  # contato já tem evento aberto
+    sessao.execute(
+        update(EnriquecimentoEvento).where(EnriquecimentoEvento.id == aberto).values(status="erro")
+    )
+    sessao.commit()
+    assert reprocessar(sessao, None) == [aberto]  # o antigo fica: o novo o substitui
+    assert _evento(sessao, antigo).status == "erro"

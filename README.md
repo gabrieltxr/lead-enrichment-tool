@@ -4,7 +4,7 @@ Projeto que enriquece automaticamente os contatos criados no HubSpot com dados d
 
 Este README é o material de apoio para o Claude Code. Ele descreve o que já existe, o que está planejado e as regras que não devem ser alteradas sem revisão.
 
-> Os blocos marcados com **TODO** dependem de informações que ainda não foram levantadas (principalmente do painel de funil). Preencha antes de pedir mudanças nessas partes.
+> Os blocos marcados com **TODO** dependem de informações de cada empresa (responsáveis LGPD, contrato com a Apollo, perfil de cliente ideal). Preencha antes de colocar em produção.
 
 ---
 
@@ -15,9 +15,9 @@ O sistema tem dois componentes que se completam:
 | Componente | Função | Estado |
 |---|---|---|
 | **Serviço de enriquecimento** (este repositório) | Recebe contatos novos do HubSpot, consulta fontes externas, grava os dados de volta no CRM e registra auditoria | Fase 3 concluída (BrasilAPI + fonte paga opcional por domínio + observabilidade) |
-| **Painel de funil com alertas** | Mostra o funil por etapa, identifica negócios parados e dispara alertas, usando os campos enriquecidos para priorizar | TODO: confirmar status e stack |
+| **Painel de funil com alertas** (este repositório) | Copia os negócios do HubSpot para o Postgres, cria tarefas para negócios parados, manda um resumo diário ao gestor e alimenta o painel no Power BI | Implementado: sincronização, fit e porte, alertas e views do painel (seção 4) |
 
-Ponto de ligação: os dados gravados pelo enriquecimento (porte, setor, região, origem e data do enriquecimento) viram propriedades do HubSpot. O painel lê essas propriedades para segmentar o funil e decidir a prioridade de cada alerta.
+Ponto de ligação: o enriquecimento grava no contato porte, setor, região e as faixas de porte e fit. A sincronização leva essas faixas para cada negócio, e elas segmentam o funil e ajustam o limite de cada alerta.
 
 ---
 
@@ -39,13 +39,22 @@ POST /webhooks/hubspot ──► PostgreSQL (fila de eventos + auditoria)
                                │
                                ▼
                    Regras de confiança → propriedades no HubSpot
+                   (inclui faixa_porte, fit_score e faixa_fit)
                                │
                                ▼
-              HubSpot (negócios e contatos) ──► Painel de funil (Power BI)
-                                                    │
-                                                    ▼
-                                         Alertas de negócios parados
+              HubSpot (pipelines, negócios, contatos)
+                               │  API a cada 15 min (python -m app.servicos.funil)
+                               ▼
+              PostgreSQL (funil_*: cópia mínima, etapas, fit e porte)
+                     │                                │
+                     ▼                                ▼
+       Alertas (app.servicos.alertas)       Views do schema painel
+          │                  │                        │  usuário só de leitura
+          ▼                  ▼                        ▼
+   Tarefa no HubSpot   Resumo por e-mail    Painel de funil (Power BI)
 ```
+
+O painel lê só o Postgres e não dispara alertas: o Power BI só alerta sobre números agregados, não sobre um negócio específico.
 
 Princípios:
 - **Nada é processado de forma síncrona na ingestão.** O webhook só grava na fila e responde.
@@ -161,12 +170,25 @@ A tabela `consumo_fonte` guarda um contador por fonte e mês (UTC). Antes de cad
 
 ## 4. Painel de funil com alertas
 
-**TODO: preencher esta seção.** Pontos a definir:
-- Stack do painel: Power BI conectado ao PostgreSQL de auditoria, à API do HubSpot ou a um export?
-- Fonte dos negócios e das etapas do funil: conector HubSpot, export ou tabela intermediária?
-- Regra de "negócio parado": dias sem movimentação por etapa, com limite por segmento?
-- Canal do alerta: Teams, WhatsApp, e-mail ou Slack?
-- Ferramenta de automação do alerta: Power Automate, n8n ou o próprio worker?
+Decisões de 10 e 11/12/2026 (análise completa no documento "Painel de funil com alertas: opções e recomendações"):
+
+| Ponto | Decisão | Por quê |
+|---|---|---|
+| Fonte dos dados | O serviço copia pipelines, negócios e o histórico de etapas para o Postgres (4.0) | Não há conector oficial do HubSpot no Power BI, e no Starter o tempo na etapa só existe no histórico da API |
+| Stack do painel | Power BI lendo views prontas do schema `painel` (4.4); no começo só no Desktop, sem gateway | A regra fica em Python, testada, e o Power BI só desenha |
+| Negócio parado | Dias na etapa acima do limite, ajustado pela faixa de fit, sem atividade recente nem agendada (4.2) | Pega negócio que tem atividade mas não avança, e ignora quem tem próximo passo marcado |
+| Limite por etapa | Sugestão pelo histórico (percentil 75), ajustada em `LIMITES_ETAPA` antes de ligar | Parte de dados reais de cada empresa |
+| Canal | Tarefa no HubSpot para o dono do negócio e resumo diário por e-mail para o gestor | O dado não sai do CRM, e e-mail é o canal que qualquer empresa tem |
+| Automação | Job `alertas` no próprio serviço | Testado, versionado e idempotente; os alertas do Power BI não funcionam por negócio |
+| Fit e porte | Calculados pelo serviço com `FIT_REGRAS` (exemplo genérico, cada empresa ajusta) (4.1) | O Starter não tem propriedade calculada |
+| Nome do negócio | Não é copiado; o painel mostra o ID com link para o HubSpot | Razão social de MEI é dado pessoal |
+
+Para ligar tudo, na ordem:
+1. No app do HubSpot, adicione os escopos de leitura de negócios, empresas e contatos, e o de criação de tarefas (4.2). Para `FUNIL_GRAVAR_FIT_NO_NEGOCIO=true`, adicione também o de escrita em negócios.
+2. Ligue `FUNIL_ATIVO=true` e espere a primeira sincronização (leitura completa).
+3. Rode `python -m app.servicos.alertas --sugerir-limites`, ajuste a linha `LIMITES_ETAPA` com o time comercial e copie para o `.env`.
+4. Preencha `RESUMO_DESTINATARIOS`, `SMTP_*` e `HUBSPOT_PORTAL_ID`, e ligue `ALERTAS_ATIVO=true`.
+5. Crie o usuário `painel_leitura` e monte o painel seguindo `docs/painel-power-bi.md`.
 
 ### 4.0 Sincronização dos negócios (implementada)
 
@@ -386,6 +408,8 @@ pip-audit -r requirements.lock   # opcional
 | Canal de contato dos titulares | TODO |
 | Base legal do tratamento (com teste de balanceamento, se for legítimo interesse) | TODO |
 | Contrato com a Apollo (operador e transferência internacional) | TODO, antes de `FONTE_DOMINIO_ATIVA=true` |
+| Microsoft (Power BI online), se o painel for publicado | TODO, antes de publicar (operador e transferência internacional) |
+| Provedor de SMTP do resumo, se externo | TODO, antes de preencher `RESUMO_DESTINATARIOS` |
 
 Microempresas, EPPs e startups podem ser dispensadas de nomear encarregado (Resolução CD/ANPD nº 2/2022), mas continuam obrigadas a manter canal com os titulares. A dispensa não vale para tratamento de alto risco. O enriquecimento com dados de terceiros pode se enquadrar nisso: confirme com a assessoria jurídica.
 
@@ -430,7 +454,10 @@ Ao trabalhar neste repositório:
 
 ## 11. Pendências
 
-- [ ] Preencher a seção 4 (painel de funil, stack, regras de alerta).
+- [ ] Confirmar numa conta real o escopo de criação de tarefas e o tipo de associação tarefa → negócio (216).
+- [ ] Ajustar `LIMITES_ETAPA` com o time comercial antes de ligar os alertas.
+- [ ] Montar o painel no Power BI Desktop e exportar o modelo para `docs/painel/funil.pbit`.
+- [ ] Regravar as fixtures de pipelines, negócios e associações com uma conta de teste.
 - [ ] Ajustar `FIT_REGRAS` ao perfil de cliente ideal de cada empresa.
 - [ ] Confirmar o valor de `PROPRIEDADE_CNPJ` na conta.
 - [ ] Assinar contrato com a Apollo antes de ligar a fonte paga.

@@ -7,7 +7,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from app.config import Settings
-from app.db.models import AlertaNegocio, FunilEtapa, FunilMovimento, FunilNegocio
+from app.db.models import (
+    AlertaNegocio,
+    FunilEtapa,
+    FunilMovimento,
+    FunilNegocio,
+    FunilSincronizacao,
+)
 from app.servicos.alertas import Alertas, imprimir_sugestao, sugerir_limites
 
 # Quinta-feira, 10/12/2026, 12:00 em São Paulo (15:00 UTC).
@@ -81,6 +87,8 @@ def _etapas(sessao):
                 tipo="aberta",
                 arquivada=True,
             ),
+            # Funil sincronizado há pouco (senão as tarefas ficam suspensas).
+            FunilSincronizacao(nome="negocios", ultima_execucao_em=AGORA - timedelta(minutes=10)),
         ]
     )
     sessao.commit()
@@ -141,6 +149,8 @@ async def test_cria_tarefa_para_o_dono_e_nao_repete_na_mesma_janela(montar, sess
 
     assert (await alertas.executar_ciclo(AGORA + timedelta(hours=1))).alertas_criados == 0
     # Na janela seguinte (7 dias depois), um novo alerta.
+    sessao.get(FunilSincronizacao, "negocios").ultima_execucao_em = AGORA + timedelta(days=7)
+    sessao.commit()
     assert (await alertas.executar_ciclo(AGORA + timedelta(days=7))).alertas_criados == 1
     assert len(hubspot.tarefas) == 2
 
@@ -292,3 +302,39 @@ async def test_sem_destinatarios_nao_envia(montar, sessao, correio):
     _negocio(sessao, "1", dias=20)
     assert (await montar().executar_ciclo(AGORA)).resumo_enviado is False
     assert correio.enviados == []
+
+
+async def test_funil_desatualizado_suspende_tarefas_e_avisa_no_resumo(
+    montar, sessao, hubspot, correio
+):
+    sessao.get(FunilSincronizacao, "negocios").ultima_execucao_em = AGORA - timedelta(hours=3)
+    sessao.commit()
+    _negocio(sessao, "1", dias=20, fit="alto")
+    alertas = montar(
+        resumo_destinatarios="gestor@exemplo.com", smtp_host="smtp", smtp_remetente="a@b.c"
+    )
+
+    resumo = await alertas.executar_ciclo(AGORA)
+
+    assert resumo.funil_desatualizado is True
+    assert (resumo.parados, resumo.alertas_criados) == (1, 0)
+    assert hubspot.tarefas == []
+    assert sessao.scalars(select(AlertaNegocio)).all() == []
+    assert "ATENÇÃO: a sincronização do funil não roda desde 10/12 09:00" in correio.enviados[0][2]
+
+    # Sincronização voltou: o alerta sai no ciclo seguinte.
+    sessao.get(FunilSincronizacao, "negocios").ultima_execucao_em = AGORA
+    sessao.commit()
+    resumo = await alertas.executar_ciclo(AGORA)
+    assert (resumo.funil_desatualizado, resumo.alertas_criados) == (False, 1)
+
+
+async def test_funil_nunca_sincronizado_conta_como_desatualizado(montar, sessao, hubspot):
+    sessao.delete(sessao.get(FunilSincronizacao, "negocios"))
+    sessao.commit()
+    _negocio(sessao, "1", dias=20)
+
+    resumo = await montar().executar_ciclo(AGORA)
+
+    assert resumo.funil_desatualizado is True
+    assert hubspot.tarefas == []

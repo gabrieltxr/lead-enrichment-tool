@@ -154,6 +154,42 @@ async def test_falha_do_provedor_registra_erro_e_reprocessa_sem_duplicar(montar,
     assert consumo_do_mes(sessao) == {"provedor_x": 2}  # cada tentativa conta
 
 
+async def test_falha_no_hubspot_reaproveita_consulta_paga_sem_gastar_credito(
+    montar, sessao, provedor
+):
+    hubspot = HubSpotFalso({"101": _contato()}, propriedades=["numberofemployees"])
+    hubspot.falhar_atualizacao = True
+    evento_id = _novo_evento(sessao)
+    worker = montar(hubspot)
+
+    await worker.executar_ciclo()
+    assert _evento(sessao, evento_id).status == "pendente"
+    consulta = _consultas(sessao, evento_id)["provedor_x"]
+    assert consulta.resultado == "com_dados"
+    assert {c["campo"] for c in consulta.campos} == set(MAPA_CAMPOS)
+
+    hubspot.falhar_atualizacao = False
+    _liberar(sessao, evento_id)
+    await worker.executar_ciclo()
+
+    assert _evento(sessao, evento_id).status == "concluido"
+    assert hubspot.contatos["101"]["numberofemployees"] == "120"
+    assert _campos(sessao, evento_id)["num_funcionarios"].confianca == Decimal("0.85")
+    assert provedor.chamadas == 1
+    assert consumo_do_mes(sessao) == {"provedor_x": 1}
+
+
+async def test_fonte_gratuita_nao_guarda_campos_na_consulta(montar, sessao):
+    hubspot = HubSpotFalso({"101": _contato()})
+    evento_id = _novo_evento(sessao)
+
+    await montar(hubspot).executar_ciclo()
+
+    consultas = _consultas(sessao, evento_id)
+    assert consultas["brasilapi"].campos is None
+    assert consultas["provedor_x"].campos is not None
+
+
 async def test_mesma_propriedade_por_fontes_diferentes_nao_vira_campo_manual(engine, sessao):
     """BrasilAPI grava company (razao_social); na reexecução, nome_empresa da
     Apollo vê o valor do próprio serviço, não um valor manual."""

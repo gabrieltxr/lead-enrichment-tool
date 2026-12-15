@@ -188,7 +188,16 @@ class Worker:
         """Consulta uma fonte, respeitando o limite mensal, e registra o resultado."""
         extra = {"evento_id": evento.id, "hubspot_contact_id": evento.hubspot_contact_id,
                  "fonte": fonte.nome}
-        if fonte.limite_mensal is not None and not self._reservar_consumo(fonte):
+        paga = fonte.limite_mensal is not None
+        if paga:
+            anteriores = self._consulta_anterior(evento.id, fonte.nome)
+            if anteriores is not None:
+                # Nova tentativa do mesmo evento: a fonte já respondeu e o
+                # crédito já foi gasto. Reaproveita sem chamar de novo.
+                logger.info("consulta paga reaproveitada", extra={
+                    **extra, "campos": len(anteriores)})
+                return anteriores
+        if paga and not self._reservar_consumo(fonte):
             motivo = f"limite mensal de {fonte.limite_mensal} consultas atingido"
             self._registrar_consulta(evento.id, fonte.nome, "limite_atingido", motivo)
             logger.warning("fonte pulada: limite mensal atingido", extra=extra)
@@ -200,25 +209,43 @@ class Worker:
             logger.warning("fonte falhou", extra={**extra, "erro": type(exc).__name__})
             raise
         resultado = "com_dados" if campos else "sem_dados"
-        self._registrar_consulta(evento.id, fonte.nome, resultado, None)
+        self._registrar_consulta(
+            evento.id, fonte.nome, resultado, None,
+            [_campo_para_json(c) for c in campos] if paga else None,
+        )
         logger.info("fonte consultada", extra={**extra, "resultado": resultado,
                                                 "campos": len(campos)})
         return campos
+
+    def _consulta_anterior(self, evento_id: int, fonte: str) -> list[CampoEncontrado] | None:
+        """Campos de uma consulta paga já respondida neste evento, ou None."""
+        with self.sessoes() as sessao:
+            consulta = sessao.scalar(select(EnriquecimentoConsulta).where(
+                EnriquecimentoConsulta.evento_id == evento_id,
+                EnriquecimentoConsulta.fonte == fonte,
+                EnriquecimentoConsulta.resultado.in_(("com_dados", "sem_dados")),
+                EnriquecimentoConsulta.campos.is_not(None),
+            ))
+            if consulta is None:
+                return None
+            return [_campo_do_json(c) for c in consulta.campos]
 
     def _reservar_consumo(self, fonte: Fonte) -> bool:
         with self.sessoes() as sessao, sessao.begin():
             return consumo.reservar(sessao, fonte.nome, fonte.limite_mensal or 0)
 
     def _registrar_consulta(
-        self, evento_id: int, fonte: str, resultado: str, motivo: str | None
+        self, evento_id: int, fonte: str, resultado: str, motivo: str | None,
+        campos: list[dict] | None = None,
     ) -> None:
         """Último resultado de cada fonte por evento (upsert: reprocessar não duplica)."""
         stmt = insert(EnriquecimentoConsulta).values(
-            evento_id=evento_id, fonte=fonte, resultado=resultado, motivo=motivo
+            evento_id=evento_id, fonte=fonte, resultado=resultado, motivo=motivo, campos=campos
         )
         stmt = stmt.on_conflict_do_update(
             constraint="uq_enriquecimento_consulta_evento_fonte",
-            set_={"resultado": resultado, "motivo": motivo, "consultado_em": _agora()},
+            set_={"resultado": resultado, "motivo": motivo, "campos": campos,
+                  "consultado_em": _agora()},
         )
         with self.sessoes() as sessao, sessao.begin():
             sessao.execute(stmt)
@@ -314,6 +341,14 @@ class Worker:
         nota_id = await self.hubspot.criar_nota(evento.hubspot_contact_id, corpo_nota(resultados))
         with self.sessoes() as sessao, sessao.begin():
             sessao.get(EnriquecimentoEvento, evento.id).hubspot_nota_id = nota_id
+
+
+def _campo_para_json(campo: CampoEncontrado) -> dict:
+    return {"campo": campo.campo, "valor": campo.valor, "confianca": str(campo.confianca)}
+
+
+def _campo_do_json(dados: dict) -> CampoEncontrado:
+    return CampoEncontrado(dados["campo"], dados["valor"], Decimal(dados["confianca"]))
 
 
 def corpo_nota(resultados: list[ResultadoCampo]) -> str:

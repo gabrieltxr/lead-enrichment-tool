@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: leads
+          POSTGRES_PASSWORD: leads
+          POSTGRES_DB: leads_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U leads -d leads_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg2://leads:leads@localhost:5432/leads_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Dependências (travadas, com hashes)
+        run: |
+          pip install --require-hashes -r requirements-dev.lock
+          pip install --no-deps -e .
+      - name: Testes com cobertura
+        run: pytest -q --cov=app --cov=scripts --cov-fail-under=80
+
+  qualidade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ferramentas
+        run: pip install ruff pip-audit
+      - name: Lint
+        run: ruff check --select E,F,W,B,S --ignore S101,E501 app scripts
+      - name: Vulnerabilidades nas dependências travadas
+        run: pip-audit -r requirements.lock --require-hashes --disable-pip

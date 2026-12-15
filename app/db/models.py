@@ -19,6 +19,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 STATUS_EVENTO = ("pendente", "processando", "concluido", "erro")
@@ -115,6 +116,9 @@ class EnriquecimentoConsulta(Base):
     resultado: Mapped[str] = mapped_column(String(20), nullable=False)
     # Classe do erro ou motivo do pulo; nunca dados do lead.
     motivo: Mapped[str | None] = mapped_column(String(200))
+    # Só fontes pagas: campos devolvidos ([{campo, valor, confianca}]), para a
+    # nova tentativa do evento não gastar outro crédito.
+    campos: Mapped[list[dict] | None] = mapped_column(JSONB)
     consultado_em: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

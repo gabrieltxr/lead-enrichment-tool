@@ -54,6 +54,8 @@ from app.utils.logging import configurar_logging
 logger = logging.getLogger(__name__)
 
 NOME_ESTADO_RESUMO = "resumo_alertas"
+# Estado gravado pela sincronização do funil (app.servicos.funil.NOME_ESTADO).
+NOME_ESTADO_FUNIL = "negocios"
 UM_DIA = timedelta(days=1)
 
 
@@ -89,6 +91,9 @@ class ResumoCiclo:
     alertas_criados: int = 0
     falhas: int = 0
     resumo_enviado: bool = False
+    # Funil sem sincronizar há mais de ALERTAS_FUNIL_ATRASO_MAXIMO_MINUTOS: as
+    # tarefas ficam suspensas, porque o negócio pode já ter andado no HubSpot.
+    funil_desatualizado: bool = False
 
 
 def _agora() -> datetime:
@@ -200,6 +205,16 @@ class Alertas:
         self.settings = settings
         self.enviar_email = enviar_email
 
+    def ultima_sincronizacao_funil(self) -> datetime | None:
+        with self.sessoes() as sessao:
+            estado = sessao.get(FunilSincronizacao, NOME_ESTADO_FUNIL)
+            return estado.ultima_execucao_em if estado else None
+
+    def funil_desatualizado(self, agora: datetime) -> bool:
+        ultima = self.ultima_sincronizacao_funil()
+        atraso = timedelta(minutes=self.settings.alertas_funil_atraso_maximo_minutos)
+        return ultima is None or agora - ultima > atraso
+
     def parados(self, agora: datetime) -> list[Parado]:
         s = self.settings
         with self.sessoes() as sessao:
@@ -265,8 +280,14 @@ class Alertas:
         resumo = ResumoCiclo()
         parados = self.parados(agora)
         resumo.parados = len(parados)
+        resumo.funil_desatualizado = self.funil_desatualizado(agora)
+        if resumo.funil_desatualizado:
+            logger.warning(
+                "funil desatualizado; tarefas suspensas até a sincronização voltar",
+                extra={"ultima_sincronizacao": str(self.ultima_sincronizacao_funil())},
+            )
         for parado in parados:
-            if not parado.gera_tarefa:
+            if not parado.gera_tarefa or resumo.funil_desatualizado:
                 continue
             try:
                 if await self._alertar(parado, agora):
@@ -280,7 +301,9 @@ class Alertas:
                         "erro": type(exc).__name__,
                     },
                 )
-        resumo.resumo_enviado = await self.enviar_resumo_se_for_hora(agora, parados)
+        resumo.resumo_enviado = await self.enviar_resumo_se_for_hora(
+            agora, parados, resumo.funil_desatualizado
+        )
         logger.info(
             "alertas verificados",
             extra={
@@ -288,6 +311,7 @@ class Alertas:
                 "alertas_criados": resumo.alertas_criados,
                 "falhas": resumo.falhas,
                 "resumo_enviado": resumo.resumo_enviado,
+                "funil_desatualizado": resumo.funil_desatualizado,
             },
         )
         return resumo
@@ -308,7 +332,11 @@ class Alertas:
             sessao.execute(stmt)
 
     def montar_resumo(
-        self, desde: datetime, agora: datetime, parados: list[Parado]
+        self,
+        desde: datetime,
+        agora: datetime,
+        parados: list[Parado],
+        funil_desatualizado: bool = False,
     ) -> tuple[str, str]:
         s = self.settings
         local = agora.astimezone(ZoneInfo(s.resumo_fuso))
@@ -326,6 +354,17 @@ class Alertas:
             )
             novos = sessao.execute(stmt).all()
         linhas = [f"Resumo de negócios parados, {local:%d/%m/%Y}.", ""]
+        if funil_desatualizado:
+            ultima = self.ultima_sincronizacao_funil()
+            quando = (
+                f"{ultima.astimezone(ZoneInfo(s.resumo_fuso)):%d/%m %H:%M}" if ultima else "nunca"
+            )
+            linhas += [
+                f"ATENÇÃO: a sincronização do funil não roda desde {quando}. "
+                "Nenhuma tarefa foi criada e a lista abaixo pode estar desatualizada. "
+                "Verifique o job funil (logs e token do HubSpot).",
+                "",
+            ]
         if novos:
             linhas.append(f"{len(novos)} alerta(s) novo(s), cada um com tarefa para o dono:")
             for alerta, etapa_nome in novos:
@@ -357,7 +396,9 @@ class Alertas:
         assunto = f"Negócios parados: {len(novos)} alerta(s) novo(s) em {local:%d/%m}"
         return assunto, "\n".join(linhas)
 
-    async def enviar_resumo_se_for_hora(self, agora: datetime, parados: list[Parado]) -> bool:
+    async def enviar_resumo_se_for_hora(
+        self, agora: datetime, parados: list[Parado], funil_desatualizado: bool = False
+    ) -> bool:
         s = self.settings
         destinatarios = s.destinatarios_resumo
         if not destinatarios or self.enviar_email is None:
@@ -370,7 +411,7 @@ class Alertas:
         if ultimo and ultimo.astimezone(fuso).date() >= local.date():
             return False
         desde = ultimo or agora - UM_DIA
-        assunto, texto = self.montar_resumo(desde, agora, parados)
+        assunto, texto = self.montar_resumo(desde, agora, parados, funil_desatualizado)
         await asyncio.to_thread(self.enviar_email, destinatarios, assunto, texto)
         self._marcar_resumo(agora)
         return True

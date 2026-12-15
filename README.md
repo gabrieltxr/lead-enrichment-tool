@@ -163,6 +163,7 @@ Os eventos voltam a `pendente` com `tentativas` zerado.
 
 A tabela `consumo_fonte` guarda um contador por fonte e mês (UTC). Antes de cada consulta paga, o worker incrementa o contador com uma única instrução `INSERT ... ON CONFLICT DO UPDATE ... WHERE consultas < limite`. Assim, vários workers nunca ultrapassam o limite.
 - Cada consulta feita conta, com ou sem dados, inclusive novas tentativas.
+- Se o evento falhar depois que a fonte paga respondeu (na gravação no HubSpot ou na nota), a nova tentativa reaproveita os campos guardados em `enriquecimento_consulta.campos` e não gasta outro crédito. Uma consulta que falhou não é reaproveitada.
 - Ao atingir o limite, a fonte é pulada e o motivo `limite_atingido` vai para a auditoria e o log. O evento segue com as outras fontes.
 - O contador zera na virada do mês.
 
@@ -254,6 +255,8 @@ Antes de ligar os alertas, veja a sugestão com `python -m app.servicos.alertas 
 **Sem reenvio:** `alerta_negocio` aceita um alerta por negócio, etapa e janela de `ALERTAS_JANELA_DIAS`. O registro e a tarefa ficam na mesma transação: se o HubSpot falhar, o alerta volta no próximo ciclo. Negócio que muda de etapa começa a contar de novo.
 
 **Resumo do gestor:** um e-mail por dia para `RESUMO_DESTINATARIOS`, a partir de `RESUMO_HORA` no fuso `RESUMO_FUSO`, por SMTP (`SMTP_*`). Traz os alertas novos desde o último resumo (etapa, dias, limite, faixa e link para o negócio, se `HUBSPOT_PORTAL_ID` estiver preenchido) e quantos negócios estão parados. Na segunda, inclui os parados de fit baixo.
+
+**Funil desatualizado:** se a sincronização do funil não roda há mais de `ALERTAS_FUNIL_ATRASO_MAXIMO_MINUTOS` (60), nenhuma tarefa é criada, porque o negócio pode já ter andado no HubSpot. O log avisa a cada ciclo e o resumo do gestor abre com um aviso. Quando a sincronização volta, os alertas saem no ciclo seguinte.
 
 Nem a tarefa nem o e-mail levam nome do negócio ou dado de contato.
 
@@ -354,6 +357,8 @@ Cobertura mínima de 80%. O `pytest` puro não mede cobertura; para conferir (co
 pytest --cov=app --cov-fail-under=80
 ```
 
+No GitHub, o workflow `.github/workflows/ci.yml` roda a cada push e pull request: testes com PostgreSQL 16 e cobertura mínima de 80%, lint (`ruff`) e auditoria das dependências travadas (`pip-audit`).
+
 ### Migrações
 
 ```bash
@@ -381,7 +386,7 @@ pip-audit -r requirements.lock   # opcional
 
 - `enriquecimento_evento` (fila): status (`pendente`, `processando`, `concluido`, `erro`) com CHECK no banco, `tentativas`, reserva e mensagem de erro.
 - `enriquecimento_campo` (auditoria): uma linha por campo e fonte, com confiança `NUMERIC(3,2)` entre 0 e 1, motivo e flag `aplicado`.
-- `enriquecimento_consulta`: resultado de cada fonte por evento. Necessária para a taxa de sucesso, porque a auditoria de campos não registra consultas vazias ou com falha.
+- `enriquecimento_consulta`: resultado de cada fonte por evento. Necessária para a taxa de sucesso, porque a auditoria de campos não registra consultas vazias ou com falha. Para a fonte paga, guarda também os campos devolvidos (dados da empresa), para a nova tentativa não gastar outro crédito; somem com o evento no expurgo.
 - `consumo_fonte`: contador mensal atômico da fonte paga.
 - `funil_etapa`, `funil_negocio`, `funil_movimento` e `funil_sincronizacao`: cópia mínima dos pipelines e negócios para o painel e os alertas (seção 4.0). `funil_sincronizacao` também guarda a data do último resumo de alertas.
 - `alerta_negocio`: alertas criados, com o ID da tarefa no HubSpot. Apagados junto com o negócio.

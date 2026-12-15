@@ -121,6 +121,10 @@ class Settings(BaseSettings):
     alertas_janela_dias: int = Field(default=7, ge=1)
     # Prazo da tarefa criada no HubSpot, em dias a partir do alerta.
     alertas_prazo_tarefa_dias: int = Field(default=1, ge=0)
+    # Sem sincronização do funil há mais que isto, nenhuma tarefa é criada (os
+    # dados podem estar velhos) e o resumo avisa. Use algumas vezes
+    # FUNIL_INTERVALO_MINUTOS.
+    alertas_funil_atraso_maximo_minutos: float = Field(default=60, gt=0)
     # ID da conta (portal) no HubSpot, só para montar links no e-mail.
     hubspot_portal_id: str | None = None
 

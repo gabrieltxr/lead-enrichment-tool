@@ -239,6 +239,12 @@ Nem a tarefa nem o e-mail levam nome do negócio ou dado de contato.
 
 Cruzar negócios parados e fechados por faixa de fit e porte mostra se o score de enriquecimento prevê conversão. Use isso para ajustar as regras de confiança e o score.
 
+### 4.4 Painel no Power BI
+
+O Power BI lê só as views do schema `painel` (migração 0007), com o usuário `painel_leitura`, que não enxerga a auditoria nem a fila (`docs/sql/usuario_painel.sql`). As views já trazem a regra pronta: situação do negócio, dias na etapa, faixas de fit e porte, alertas, funil por etapa, fit × resultado e saúde do enriquecimento. Nenhuma tem nome do negócio, ID de contato ou valor de campo enriquecido.
+
+O passo a passo de conexão, relacionamentos, medidas DAX, páginas sugeridas e publicação está em [`docs/painel-power-bi.md`](docs/painel-power-bi.md).
+
 ---
 
 ## 5. Configuração
@@ -357,6 +363,7 @@ pip-audit -r requirements.lock   # opcional
 - `consumo_fonte`: contador mensal atômico da fonte paga.
 - `funil_etapa`, `funil_negocio`, `funil_movimento` e `funil_sincronizacao`: cópia mínima dos pipelines e negócios para o painel e os alertas (seção 4.0). `funil_sincronizacao` também guarda a data do último resumo de alertas.
 - `alerta_negocio`: alertas criados, com o ID da tarefa no HubSpot. Apagados junto com o negócio.
+- Schema `painel`: views de leitura para o Power BI (seção 4.4).
 
 ### LGPD
 

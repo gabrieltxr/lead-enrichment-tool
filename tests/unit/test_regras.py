@@ -63,3 +63,19 @@ def test_mesmo_valor_ja_gravado_pelo_servico_nao_regrava():
 
 def test_mesmo_valor_digitado_manualmente_nao_conta_como_aplicado():
     assert _decidir(atual="ACME") == Decisao(False, False, "valor_igual_existente")
+
+
+def test_reenriquecimento_troca_valor_do_servico_mesmo_sem_confianca_maior():
+    anterior = GravacaoAnterior("ACME VELHA", Decimal("1.00"))
+    decisao = decidir(_campo(), "company", "ACME VELHA", anterior, MINIMA, substituir_nosso=True)
+    assert decisao == Decisao(True, True, "chave_alterada")
+
+
+def test_reenriquecimento_preserva_manual_e_respeita_minimo():
+    anterior = GravacaoAnterior("ACME VELHA", Decimal("1.00"))
+    manual = decidir(_campo(), "company", "Editado", anterior, MINIMA, substituir_nosso=True)
+    assert manual.motivo == "campo_manual"
+    baixa = decidir(
+        _campo(confianca="0.50"), "company", "ACME VELHA", anterior, MINIMA, substituir_nosso=True
+    )
+    assert baixa.motivo == "confianca_baixa"

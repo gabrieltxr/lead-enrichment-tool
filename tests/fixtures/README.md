@@ -6,6 +6,9 @@ documentado de cada API.
 - `brasilapi/cnpj_19131243000197.json`: formato de `GET /api/cnpj/v1/{cnpj}`.
   CNPJ público usado nos exemplos da BrasilAPI. Os dados do sócio (QSA) foram
   substituídos por valores fictícios.
+- `brasilapi/cnpj_11222333000181.json`: mesmo formato, com dados fictícios
+  (CNPJ de exemplo com dígitos válidos). Usada no teste de reenriquecimento
+  por troca de CNPJ.
 - `hubspot/*.json`: formato das respostas da API CRM v3 (contato, nota e
   lista de propriedades), com dados fictícios.
 - `hubspot/pipelines_negocios.json`, `negocio_com_historico.json` e

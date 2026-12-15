@@ -41,6 +41,7 @@ class EventoReservado:
     hubspot_contact_id: str
     tentativas: int
     hubspot_nota_id: str | None
+    gatilho: str = "criacao"
 
 
 @dataclass(frozen=True)
@@ -113,7 +114,9 @@ class Worker:
                 ev.tentativas += 1
                 ev.proxima_tentativa_em = reserva
             return [
-                EventoReservado(e.id, e.hubspot_contact_id, e.tentativas, e.hubspot_nota_id)
+                EventoReservado(
+                    e.id, e.hubspot_contact_id, e.tentativas, e.hubspot_nota_id, e.gatilho
+                )
                 for e in eventos
             ]
 
@@ -279,16 +282,27 @@ class Worker:
         encontrados: list[tuple[str, CampoEncontrado]],
         contato: dict[str, str | None],
         anteriores: dict[str, GravacaoAnterior],
+        reenriquecimento: bool = False,
     ) -> list[ResultadoCampo]:
-        """Aplica as regras, da maior confiança para a menor, campo a campo."""
+        """Aplica as regras, da maior confiança para a menor, campo a campo.
+
+        No reenriquecimento, valores do próprio serviço podem ser trocados, mas
+        só pelo primeiro campo (o de maior confiança) que resolver a
+        propriedade nesta rodada: um dado de CNPJ mantido não é trocado pelo
+        dado do domínio.
+        """
         atuais = dict(contato)
+        resolvidas: set[str] = set()
         resultados = []
         for fonte, campo in sorted(encontrados, key=lambda fc: fc[1].confianca, reverse=True):
             prop = self.settings.mapa_propriedades.get(campo.campo)
             decisao = decidir(
                 campo, prop, atuais.get(prop) if prop else None,
                 anteriores.get(prop) if prop else None, self.settings.confianca_minima,
+                substituir_nosso=reenriquecimento and prop not in resolvidas,
             )
+            if decisao.aplicado:
+                resolvidas.add(prop)
             if decisao.gravar:
                 atuais[prop] = campo.valor
                 anteriores[prop] = GravacaoAnterior(campo.valor, campo.confianca)
@@ -324,10 +338,13 @@ class Worker:
 
     async def processar_evento(self, evento: EventoReservado) -> None:
         dados, contato = await self._ler_lead(evento.hubspot_contact_id)
+        self._registrar_chaves(evento.id, dados)
         encontrados = await self._consultar_fontes(evento, dados)
         with self.sessoes() as sessao, sessao.begin():
             anteriores = self._gravacoes_anteriores(sessao, evento.hubspot_contact_id)
-            resultados = self._decidir_todos(encontrados, contato, anteriores)
+            resultados = self._decidir_todos(
+                encontrados, contato, anteriores, evento.gatilho != "criacao"
+            )
             # Auditoria e escrita no HubSpot na mesma transação: se o HubSpot
             # falhar, a auditoria é desfeita e o evento volta para a fila.
             self._gravar_auditoria(sessao, evento.id, resultados)
@@ -337,8 +354,15 @@ class Worker:
         if resultados and evento.hubspot_nota_id is None:
             await self._criar_nota(evento, resultados)
 
+    def _registrar_chaves(self, evento_id: int, dados: DadosLead) -> None:
+        """CNPJ e domínio usados na consulta: base para ignorar mudança sem efeito."""
+        with self.sessoes() as sessao, sessao.begin():
+            ev = sessao.get(EnriquecimentoEvento, evento_id)
+            ev.cnpj_consultado = dados.cnpj
+            ev.dominio_consultado = dados.dominio
+
     async def _criar_nota(self, evento: EventoReservado, resultados: list[ResultadoCampo]) -> None:
-        nota_id = await self.hubspot.criar_nota(evento.hubspot_contact_id, corpo_nota(resultados))
+        nota_id = await self.hubspot.criar_nota(evento.hubspot_contact_id, corpo_nota(resultados, evento.gatilho))
         with self.sessoes() as sessao, sessao.begin():
             sessao.get(EnriquecimentoEvento, evento.id).hubspot_nota_id = nota_id
 
@@ -351,12 +375,16 @@ def _campo_do_json(dados: dict) -> CampoEncontrado:
     return CampoEncontrado(dados["campo"], dados["valor"], Decimal(dados["confianca"]))
 
 
-def corpo_nota(resultados: list[ResultadoCampo]) -> str:
+def corpo_nota(resultados: list[ResultadoCampo], gatilho: str = "criacao") -> str:
     """Resumo da nota. Lista campos e fontes, nunca os valores."""
     aplicados = [r for r in resultados if r.decisao.gravar]
     linhas = [f"<li>{r.propriedade} ({r.fonte}, confiança {r.campo.confianca})</li>" for r in aplicados]
     preservados = sum(r.decisao.motivo == "campo_manual" for r in resultados)
-    partes = ["<p><strong>Enriquecimento automático</strong></p>"]
+    titulo = {
+        "cnpj": "Reenriquecimento automático (CNPJ alterado)",
+        "email": "Reenriquecimento automático (e-mail alterado)",
+    }.get(gatilho, "Enriquecimento automático")
+    partes = [f"<p><strong>{titulo}</strong></p>"]
     partes.append(f"<ul>{''.join(linhas)}</ul>" if linhas else "<p>Nenhum campo gravado.</p>")
     if preservados:
         partes.append(f"<p>{preservados} campo(s) preenchido(s) manualmente foram preservados.</p>")

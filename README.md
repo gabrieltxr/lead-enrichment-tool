@@ -70,7 +70,8 @@ Princípios:
 `POST /webhooks/hubspot`
 - Valida a assinatura do HubSpot. Falha: 401.
 - Valida o corpo (lista de 1 a 1000 eventos com `eventId`, `subscriptionType` e `objectId`). Falha: 422.
-- Grava apenas eventos `contact.creation`, um por contato. Reenvios não duplicam linhas (`ON CONFLICT DO NOTHING` sobre `hubspot_contact_id`).
+- Grava eventos `contact.creation` (um por contato: reenvios não duplicam) e, com `REENRIQUECIMENTO_ATIVO=true`, `contact.propertyChange` de `PROPRIEDADE_CNPJ` e `PROPRIEDADE_EMAIL` (seção 3.9). O resto é ignorado.
+- No máximo um evento aberto (`pendente` ou `processando`) por contato, garantido por índice único parcial.
 - Responde 200 com `{"recebidos", "gravados", "duplicados", "ignorados"}`.
 
 `GET /health`: 200 se o banco responde, 503 caso contrário.
@@ -87,7 +88,7 @@ Atrás de proxy (Cloud Run, load balancer), defina `WEBHOOK_URL_PUBLICA` com a U
 
 - `ASSINATURAS_ACEITAS` define quais valem (padrão: só v3).
 - v1 e v2 não protegem contra replay. Habilite só se o HubSpot não enviar v3.
-- Plano Starter: use app com assinatura de webhook para `contact.creation`. A ação de workflow exige Data Hub Professional ou Enterprise.
+- Plano Starter: use app com assinatura de webhook para `contact.creation` (e, para o reenriquecimento, `contact.propertyChange` das propriedades de CNPJ e e-mail). A ação de workflow exige Data Hub Professional ou Enterprise.
 - Desde 26/10/2026 o HubSpot não cria mais apps privados legados. Crie o app na plataforma de desenvolvedor (projects). O secret é o client secret do app.
 - Limites no Starter: 100 requisições a cada 10 s por app e 250.000 por dia por conta.
 
@@ -139,6 +140,7 @@ Outro provedor: `PROVEDOR_DOMINIO_PRESET=personalizado` com `PROVEDOR_DOMINIO_UR
 | Valor atual foi gravado pelo serviço e a nova confiança é maior | sim | `confianca_maior` |
 | Idem, com confiança igual ou menor | não | `confianca_nao_maior` |
 | Valor atual já é o novo valor | não | `ja_aplicado` / `valor_igual_existente` |
+| Reenriquecimento: valor atual foi gravado pelo serviço | sim, sem exigir confiança maior | `chave_alterada` |
 
 - CNPJ exato tem confiança 1.00. Domínio exato tem `PROVEDOR_DOMINIO_CONFIANCA` (padrão 0.85).
 - Quando duas fontes gravam a mesma propriedade, vence a maior confiança.
@@ -157,7 +159,7 @@ Reprocessar eventos com erro:
 python -m scripts.reprocessar --todos --dry-run
 python -m scripts.reprocessar --ids 12 15
 ```
-Os eventos voltam a `pendente` com `tentativas` zerado.
+Os eventos voltam a `pendente` com `tentativas` zerado. Só volta o evento mais recente de cada contato, e só se o contato não tiver outro evento aberto.
 
 ### 3.8 Controle de consumo mensal
 
@@ -166,6 +168,16 @@ A tabela `consumo_fonte` guarda um contador por fonte e mês (UTC). Antes de cad
 - Se o evento falhar depois que a fonte paga respondeu (na gravação no HubSpot ou na nota), a nova tentativa reaproveita os campos guardados em `enriquecimento_consulta.campos` e não gasta outro crédito. Uma consulta que falhou não é reaproveitada.
 - Ao atingir o limite, a fonte é pulada e o motivo `limite_atingido` vai para a auditoria e o log. O evento segue com as outras fontes.
 - O contador zera na virada do mês.
+
+### 3.9 Reenriquecimento (CNPJ ou e-mail alterado)
+
+Desligado por padrão (`REENRIQUECIMENTO_ATIVO=false`). Para ligar, assine no app do HubSpot `contact.propertyChange` das propriedades `PROPRIEDADE_CNPJ` e `PROPRIEDADE_EMAIL`, e defina `REENRIQUECIMENTO_ATIVO=true`.
+
+- **Quando entra na fila:** a mudança abre um evento novo (gatilho `cnpj` ou `email`) só se a chave normalizada (CNPJ válido ou domínio corporativo) for diferente da que o último evento do contato consultou. Mesmo CNPJ com outra máscara, outro e-mail do mesmo domínio, CNPJ inválido, valor apagado ou e-mail pessoal (Gmail, Outlook etc.) são ignorados e não gastam consulta paga. Contato sem evento nenhum (criado antes do serviço, ou que só recebeu o CNPJ depois) entra direto.
+- **Evento aberto:** se o contato já tem evento pendente ou em processamento, a mudança não abre outro; o worker lê os valores atuais ao processar. Uma mudança que chega depois que o worker leu o contato não é vista; use `scripts.reprocessar` se precisar.
+- **O que é regravado:** valores que o próprio serviço gravou antes são trocados pelos novos (motivo `chave_alterada`), mesmo sem confiança maior, porque descreviam a empresa antiga. Valor manual continua intocável. Numa troca de e-mail, um dado vindo do CNPJ que não mudou é mantido e não é trocado pelo dado do domínio. Se a fonte não trouxer nada para a chave nova, o valor antigo fica.
+- **Nota:** cada reenriquecimento cria uma nota nova ("Reenriquecimento automático (CNPJ alterado)"), sem valores.
+- **Custo:** troca de e-mail para outro domínio corporativo gasta 1 consulta da fonte paga, dentro do limite mensal.
 
 ---
 
@@ -384,7 +396,7 @@ pip-audit -r requirements.lock   # opcional
 
 ### Tabelas
 
-- `enriquecimento_evento` (fila): status (`pendente`, `processando`, `concluido`, `erro`) com CHECK no banco, `tentativas`, reserva e mensagem de erro.
+- `enriquecimento_evento` (fila): status (`pendente`, `processando`, `concluido`, `erro`) com CHECK no banco, `tentativas`, reserva e mensagem de erro. `gatilho` (`criacao`, `cnpj`, `email`) e as chaves usadas na consulta (`cnpj_consultado`, `dominio_consultado`, dados de empresa), que evitam reenriquecer sem mudança real.
 - `enriquecimento_campo` (auditoria): uma linha por campo e fonte, com confiança `NUMERIC(3,2)` entre 0 e 1, motivo e flag `aplicado`.
 - `enriquecimento_consulta`: resultado de cada fonte por evento. Necessária para a taxa de sucesso, porque a auditoria de campos não registra consultas vazias ou com falha. Para a fonte paga, guarda também os campos devolvidos (dados da empresa), para a nova tentativa não gastar outro crédito; somem com o evento no expurgo.
 - `consumo_fonte`: contador mensal atômico da fonte paga.
@@ -434,7 +446,7 @@ Microempresas, EPPs e startups podem ser dispensadas de nomear encarregado (Reso
 
 ## 9. Decisões de projeto (não reverter sem revisão)
 
-1. **Idempotência de ingestão por contato.** Restrição única em `hubspot_contact_id`. O `eventId` do HubSpot não garante unicidade. Se um dia for preciso re-enriquecer por outro tipo de evento, essa restrição precisa ser revista.
+1. **Idempotência de ingestão por contato e chave.** Criação entra uma vez por contato; mudança de CNPJ ou e-mail só entra se a chave normalizada mudou; no máximo um evento aberto por contato (índice único parcial). O `eventId` do HubSpot não garante unicidade e não é usado. Revisto em 2026-12-15 para o reenriquecimento (seção 3.9).
 2. **Campo manual é intocável.** Valor não gravado pelo serviço nunca é sobrescrito.
 3. **Webhook não processa síncrono.** A ingestão só grava na fila.
 4. **Assinatura v3 por padrão.** v1 e v2 são exceções, com justificativa documentada.

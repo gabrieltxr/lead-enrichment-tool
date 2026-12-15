@@ -36,17 +36,30 @@ class EnriquecimentoEvento(Base):
             "status IN ('pendente', 'processando', 'concluido', 'erro')",
             name="ck_enriquecimento_evento_status",
         ),
+        CheckConstraint(
+            "gatilho IN ('criacao', 'cnpj', 'email')", name="ck_enriquecimento_evento_gatilho"
+        ),
         Index("ix_enriquecimento_evento_status_recebido_em", "status", "recebido_em"),
-        UniqueConstraint(
-            "hubspot_contact_id", name="uq_enriquecimento_evento_hubspot_contact_id"
+        Index("ix_enriquecimento_evento_hubspot_contact_id", "hubspot_contact_id", "id"),
+        # No máximo um evento aberto por contato. A idempotência da ingestão está
+        # em app/servicos/ingestao.py (o eventId do HubSpot não é garantidamente
+        # único, por isso não é usado).
+        Index(
+            "uq_enriquecimento_evento_contato_aberto", "hubspot_contact_id", unique=True,
+            postgresql_where=text("status IN ('pendente', 'processando')"),
         ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
-    # Um contato só é criado uma vez, então o ID do contato é a chave de
-    # idempotência da ingestão: reenvios do HubSpot não criam outra linha.
-    # (O eventId do HubSpot não tem garantia de unicidade, por isso não é usado.)
     hubspot_contact_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # criacao (contato novo), cnpj ou email (reenriquecimento por mudança).
+    gatilho: Mapped[str] = mapped_column(
+        String(10), nullable=False, server_default=text("'criacao'")
+    )
+    # Chaves que o worker usou na consulta: uma mudança para o mesmo valor
+    # (ou um reenvio do HubSpot) não abre outro evento.
+    cnpj_consultado: Mapped[str | None] = mapped_column(String(14))
+    dominio_consultado: Mapped[str | None] = mapped_column(String(253))
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=text("'pendente'")
     )
